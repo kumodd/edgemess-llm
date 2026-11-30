@@ -1,0 +1,813 @@
+package com.edgemesh.llm.cluster
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.util.Log
+import com.edgemesh.llm.inference.NativeInferenceBridge
+import com.edgemesh.llm.model.ActivationPrecision
+import com.edgemesh.llm.model.DeviceCapability
+import com.edgemesh.llm.model.DeviceRole
+import com.edgemesh.llm.model.NodeConnectionState
+import com.edgemesh.llm.model.NodeTelemetrySnapshot
+import com.edgemesh.llm.model.ShardAssignment
+import com.edgemesh.llm.network.ControlFraming
+import com.edgemesh.llm.network.ControlMessage
+import com.edgemesh.llm.network.ModelTransferChannel
+import com.edgemesh.llm.network.NetworkInterfaceBinder
+import com.edgemesh.llm.network.TensorWorkerServer
+import com.edgemesh.llm.network.WifiDirectClusterManager
+import com.edgemesh.llm.security.EphemeralTlsIdentity
+import com.edgemesh.llm.security.PairingPayload
+import com.edgemesh.llm.security.Spake2Handshake
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.net.InetAddress
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLSocket
+
+/**
+ * Resilient Supporting Device (Worker Node) runtime (system_design.md §2B):
+ * - Maintains persistent Worker nodeId & TLS 1.3 identity across backgrounding & restarts
+ * - Automatic background reconnection supervisor with NSD host resolution fallback
+ * - Instant (<15ms) local cached shard SHA-256 verification on reconnect without re-streaming
+ * - Executes assigned transformer layers via native POSIX mmap & streams live telemetry
+ */
+class WorkerNodeEngine(
+    private val context: Context,
+    nodeId: String = "worker-${UUID.randomUUID().toString().take(6)}",
+    private val displayNameOverride: String? = null,
+    private val preferLoopback: Boolean = false,
+    private val sessionStore: ClusterSessionStore? = null,
+    private val wifiManager: WifiDirectClusterManager? = null
+) {
+    data class WorkerUiState(
+        val nodeId: String = "",
+        val deviceName: String = "",
+        val connectionState: NodeConnectionState = NodeConnectionState.DISCOVERED,
+        val isSessionActive: Boolean = false,
+        val isAutoReconnecting: Boolean = false,
+        val reconnectAttempt: Int = 0,
+        val clusterId: String = "",
+        val primaryHost: String = "",
+        val assignedModelName: String = "",
+        val assignment: ShardAssignment? = null,
+        val transferProgress: Float = 0f,
+        val verifiedSha256: String = "",
+        val mmapBytes: Long = 0L,
+        val kvCachedTokens: Int = 0,
+        val kvMaxTokens: Int = 4096,
+        val tokensProcessed: Long = 0L,
+        val lastForwardMs: Double = 0.0,
+        val capability: DeviceCapability? = null,
+        val telemetry: NodeTelemetrySnapshot? = null,
+        val tlsCipherSuite: String = "TLS_AES_256_GCM_SHA384",
+        val certFingerprintShort: String = "",
+        val statusMessage: String = "Ready to join an EdgeMesh cluster",
+        val errorMessage: String? = null
+    )
+
+    val nodeId: String = sessionStore?.getOrCreateWorkerNodeId() ?: nodeId
+
+    private val appContext = context.applicationContext
+    private val profiler = CapabilityProfiler(appContext)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("EdgeMeshWorker", "Handled background worker coroutine error", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+    private val controlWriteMutex = Mutex()
+    private val reconnectWakeSignal = Channel<Unit>(Channel.CONFLATED)
+
+    private val _state = MutableStateFlow(WorkerUiState(nodeId = this.nodeId))
+    val state: StateFlow<WorkerUiState> = _state.asStateFlow()
+
+    private var tlsIdentity: EphemeralTlsIdentity? = null
+    private var tensorServer: TensorWorkerServer? = null
+    private var transferServer: ModelTransferChannel.ShardReceiverServer? = null
+    private var controlSocket: SSLSocket? = null
+    private var controlOut: DataOutputStream? = null
+    private var supervisorJob: Job? = null
+    private var networkCallbackRegistered: Boolean = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (autoReconnectEnabled && controlSocket == null) {
+                reconnectWakeSignal.trySend(Unit)
+            }
+        }
+    }
+
+    @Volatile
+    private var autoReconnectEnabled: Boolean = false
+
+    @Volatile
+    private var nativeHandle: Long = -1L
+
+    @Volatile
+    private var pendingPlan: ControlMessage.ShardPlanAssign? = null
+
+    @Volatile
+    private var memoryPressureTrimmed: Boolean = false
+
+    private val tokensProcessedCounter = AtomicLong(0L)
+
+    /**
+     * Automatically resumes a previously paired Worker session after app restart or service revival.
+     */
+    fun restoreSavedSessionIfNeeded(): Boolean {
+        val saved = sessionStore?.read() ?: return false
+        if (saved.activeRole != DeviceRole.WORKER) return false
+        val ws = saved.workerSession ?: return false
+        if (autoReconnectEnabled && supervisorJob?.isActive == true) return true
+
+        val restoredIdentity = if (ws.privateKeyBase64.isNotBlank() && ws.certificateBase64.isNotBlank()) {
+            runCatching {
+                EphemeralTlsIdentity.restore(this.nodeId, ws.privateKeyBase64, ws.certificateBase64)
+            }.getOrNull()
+        } else null
+
+        connectToPrimary(
+            payload = ws.pairingPayload,
+            restoredIdentity = restoredIdentity
+        )
+        return true
+    }
+
+    /**
+     * Immediately wakes any backoff timer when the user opens/reopens the app or Wi-Fi recovers.
+     */
+    fun nudgeReconnectIfNeeded() {
+        if (!restoreSavedSessionIfNeeded()) return
+        if (autoReconnectEnabled && controlSocket == null) {
+            reconnectWakeSignal.trySend(Unit)
+        }
+    }
+
+    fun connectToPrimary(
+        payload: PairingPayload,
+        restoredIdentity: EphemeralTlsIdentity? = null,
+        overrideCapabilityTransform: ((DeviceCapability) -> DeviceCapability)? = null
+    ) {
+        stopSupervisorInternal(clearSession = false)
+        autoReconnectEnabled = true
+        ensureNetworkCallbackRegistered()
+
+        // Mark session active synchronously at t=0ms so UI never flashes disconnected state on cold open
+        _state.update {
+            it.copy(
+                connectionState = if (nativeHandle > 0L) NodeConnectionState.READY else NodeConnectionState.HANDSHAKING,
+                isSessionActive = true,
+                isAutoReconnecting = false,
+                reconnectAttempt = 0,
+                clusterId = payload.clusterId,
+                primaryHost = payload.primaryHost,
+                statusMessage = "Connecting to ${payload.clusterId} (${payload.primaryHost})…",
+                errorMessage = null
+            )
+        }
+
+        supervisorJob = scope.launch {
+            val identity = restoredIdentity ?: tlsIdentity ?: EphemeralTlsIdentity.generate(this@WorkerNodeEngine.nodeId)
+            tlsIdentity = identity
+
+            // Persist worker pairing session immediately so app close/reopen resumes seamlessly
+            sessionStore?.saveWorkerSession(
+                ClusterSessionStore.PersistedWorkerSession(
+                    pairingPayload = payload,
+                    privateKeyBase64 = identity.encodePrivateKeyBase64(),
+                    certificateBase64 = identity.encodeCertificateBase64()
+                )
+            )
+
+            _state.update {
+                it.copy(certFingerprintShort = identity.shortFingerprint)
+            }
+
+            // Profile hardware once up front so reconnects are instantaneous (<50ms)
+            val initialBind = NetworkInterfaceBinder.selectPrivateBindAddress(preferLoopback)
+            val cachedCapability = runCatching {
+                val raw = profiler.profileDevice(
+                    nodeId = this@WorkerNodeEngine.nodeId,
+                    role = DeviceRole.WORKER,
+                    hostAddress = initialBind.address.hostAddress.orEmpty(),
+                    benchmarkDurationMs = if (preferLoopback) 60 else 120
+                ).let { cap ->
+                    if (!displayNameOverride.isNullOrBlank()) cap.copy(deviceName = displayNameOverride) else cap
+                }
+                overrideCapabilityTransform?.invoke(raw) ?: raw
+            }.getOrNull()
+
+            if (cachedCapability != null) {
+                _state.update {
+                    it.copy(
+                        deviceName = cachedCapability.deviceName,
+                        capability = cachedCapability
+                    )
+                }
+            }
+
+            val listenAddr = if (preferLoopback) {
+                InetAddress.getByName("127.0.0.1")
+            } else {
+                InetAddress.getByName("0.0.0.0")
+            }
+
+            var attempt = 0
+            while (isActive && autoReconnectEnabled) {
+                while (reconnectWakeSignal.tryReceive().isSuccess) { /* clear stale wake */ }
+                try {
+                    val currentHost = resolveBestPrimaryHost(payload, attempt)
+                    if (!NetworkInterfaceBinder.isPrivateOrLoopbackHost(currentHost)) {
+                        throw SecurityException("Rejected non-private Primary host $currentHost")
+                    }
+
+                    val shardDir = File(appContext.filesDir, "worker_shards/${this@WorkerNodeEngine.nodeId}").apply { mkdirs() }
+
+                    // Bind Port B & Port C on 0.0.0.0 (with strict RFC1918 + mTLS peer-cert check) so any private subnet routes cleanly
+                    ensureWorkerDataServersRunning(identity, listenAddr, shardDir)
+
+                    val tPort = checkNotNull(tensorServer).boundPort
+                    val mPort = checkNotNull(transferServer).boundPort
+
+                    if (attempt > 0) {
+                        _state.update {
+                            it.copy(
+                                isAutoReconnecting = true,
+                                reconnectAttempt = attempt,
+                                primaryHost = currentHost,
+                                statusMessage = "Reconnecting to ${payload.clusterId} ($currentHost)… [attempt #$attempt]"
+                            )
+                        }
+                    }
+
+                    val socket = identity.createClientSocket(
+                        host = currentHost,
+                        port = payload.controlPort,
+                        expectedPeerFingerprint = null, // Authenticated via SPAKE2 + TLS cert binding below
+                        connectTimeoutMs = 4500
+                    )
+                    socket.tcpNoDelay = true
+                    socket.keepAlive = true
+                    socket.soTimeout = 22_000 // Detect silent half-open dead Wi-Fi sockets cleanly
+                    controlSocket = socket
+
+                    val peerPrimaryFp = EphemeralTlsIdentity.extractPeerFingerprint(socket)
+                    val cipher = socket.session.cipherSuite ?: "TLS_AES_256_GCM_SHA384"
+
+                    // Exact local interface IP selected by the OS kernel route to Primary (never a dormant P2P IP!)
+                    val routedLocalIp = socket.localAddress?.hostAddress
+                        ?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "::" }
+                        ?: NetworkInterfaceBinder.selectPrivateBindAddress(preferLoopback).address.hostAddress.orEmpty()
+
+                    val inp = DataInputStream(BufferedInputStream(socket.inputStream, 32 * 1024))
+                    val out = DataOutputStream(BufferedOutputStream(socket.outputStream, 32 * 1024))
+                    controlOut = out
+
+                    val cap = (cachedCapability ?: profiler.profileDevice(
+                        nodeId = this@WorkerNodeEngine.nodeId,
+                        role = DeviceRole.WORKER,
+                        hostAddress = routedLocalIp,
+                        benchmarkDurationMs = 80
+                    )).copy(hostAddress = routedLocalIp)
+
+                    // SPAKE2 mutual authentication bound to both TLS 1.3 certificates
+                    val spake = Spake2Handshake(
+                        isPrimary = false,
+                        clusterId = payload.clusterId,
+                        pin = payload.pin,
+                        localNodeId = this@WorkerNodeEngine.nodeId,
+                        localCertFingerprintHex = identity.fingerprintSha256
+                    )
+                    sendControl(
+                        ControlMessage.Spake2Hello(
+                            nodeId = this@WorkerNodeEngine.nodeId,
+                            deviceName = cap.deviceName,
+                            workerPublicShareHex = spake.publicShareHex(),
+                            workerCertFingerprint = identity.fingerprintSha256,
+                            workerHost = routedLocalIp,
+                            workerTensorPort = tPort,
+                            workerTransferPort = mPort
+                        )
+                    )
+
+                    val challenge = ControlFraming.readFrame(inp) as? ControlMessage.Spake2Challenge
+                        ?: throw IllegalStateException("Expected SPAKE2 challenge from Primary")
+
+                    if (!challenge.primaryCertFingerprint.equals(peerPrimaryFp, ignoreCase = true)) {
+                        throw SecurityException("Primary certificate fingerprint mismatch during SPAKE2")
+                    }
+
+                    spake.finish(
+                        peerNodeId = challenge.primaryNodeId,
+                        peerPublicShareHex = challenge.primaryPublicShareHex,
+                        peerCertFingerprintHex = peerPrimaryFp
+                    )
+
+                    if (!spake.verifyPeerConfirmation(challenge.primaryConfirmHex)) {
+                        throw SecurityException("SPAKE2 authentication failed — incorrect PIN")
+                    }
+
+                    identity.pinPeerFingerprint(peerPrimaryFp)
+
+                    // Persist latest verified Primary host & cert fingerprint
+                    if (payload.certFingerprintSha256 != peerPrimaryFp || payload.primaryHost != currentHost) {
+                        sessionStore?.saveWorkerSession(
+                            ClusterSessionStore.PersistedWorkerSession(
+                                pairingPayload = payload.copy(
+                                    primaryHost = currentHost,
+                                    certFingerprintSha256 = peerPrimaryFp
+                                ),
+                                privateKeyBase64 = identity.encodePrivateKeyBase64(),
+                                certificateBase64 = identity.encodeCertificateBase64()
+                            )
+                        )
+                    }
+
+                    sendControl(
+                        ControlMessage.Spake2Verify(
+                            nodeId = this@WorkerNodeEngine.nodeId,
+                            workerConfirmHex = spake.localConfirmationHex(),
+                            capability = cap
+                        )
+                    )
+
+                    val result = ControlFraming.readFrame(inp) as? ControlMessage.PairingResult
+                        ?: throw IllegalStateException("Missing pairing confirmation")
+                    if (!result.accepted) {
+                        throw SecurityException(result.reason.ifBlank { "Cluster rejected pairing" })
+                    }
+
+                    // Connected & authenticated! Reset backoff counter
+                    attempt = 0
+                    val alreadyHasLoadedShard = nativeHandle > 0L
+                    _state.update {
+                        it.copy(
+                            connectionState = if (alreadyHasLoadedShard) NodeConnectionState.READY else NodeConnectionState.AUTHENTICATED,
+                            isSessionActive = true,
+                            isAutoReconnecting = false,
+                            reconnectAttempt = 0,
+                            primaryHost = currentHost,
+                            tlsCipherSuite = cipher,
+                            errorMessage = null,
+                            statusMessage = if (alreadyHasLoadedShard) {
+                                "Reconnected seamlessly — ${it.assignment?.layerLabel ?: "Shard"} active in memory"
+                            } else {
+                                "Authenticated (TLS 1.3 + SPAKE2). Synchronizing model shard…"
+                            }
+                        )
+                    }
+
+                    while (isActive && autoReconnectEnabled && !socket.isClosed) {
+                        val msg = ControlFraming.readFrame(inp)
+                        handleControlMessage(msg, shardDir)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (sec: SecurityException) {
+                    // Permanent auth failure (wrong PIN / cluster full) -> stop auto-reconnect and notify user
+                    Log.e("EdgeMeshWorker", "Permanent pairing error: ${sec.message}")
+                    autoReconnectEnabled = false
+                    sessionStore?.clearActiveSession()
+                    _state.update {
+                        it.copy(
+                            connectionState = NodeConnectionState.DISCONNECTED,
+                            isSessionActive = false,
+                            isAutoReconnecting = false,
+                            statusMessage = "Authentication rejected",
+                            errorMessage = sec.message ?: "Authentication failed"
+                        )
+                    }
+                    break
+                } catch (e: Exception) {
+                    Log.w("EdgeMeshWorker", "Transient connection interruption (will auto-reconnect): ${e.message}")
+                    runCatching { controlSocket?.close() }
+                    controlSocket = null
+                    controlOut = null
+
+                    if (!autoReconnectEnabled || !isActive) break
+
+                    attempt++
+                    wifiManager?.startPeerDiscovery()
+                    val backoffMs = when {
+                        attempt <= 2 -> 1000L
+                        attempt <= 5 -> 2000L
+                        else -> 3500L
+                    }
+                    _state.update {
+                        it.copy(
+                            isSessionActive = true,
+                            isAutoReconnecting = true,
+                            reconnectAttempt = attempt,
+                            statusMessage = "Connection interrupted — auto-reconnecting in ${backoffMs / 1000.0}s…"
+                        )
+                    }
+                    withTimeoutOrNull(backoffMs) {
+                        reconnectWakeSignal.receive()
+                    }
+                } finally {
+                    runCatching { controlSocket?.close() }
+                    controlSocket = null
+                    controlOut = null
+                }
+            }
+        }
+    }
+
+    private fun resolveBestPrimaryHost(payload: PairingPayload, attempt: Int): String {
+        if (attempt >= 2) {
+            val nsdMatch = wifiManager?.discoveredPeers?.value?.firstOrNull { peer ->
+                peer.source == WifiDirectClusterManager.PeerSource.LOCAL_NSD &&
+                    peer.displayName.equals("EdgeMesh-${payload.clusterId}", ignoreCase = true)
+            }
+            if (!nsdMatch?.address.isNullOrBlank()) {
+                return nsdMatch!!.address
+            }
+        }
+        return payload.primaryHost
+    }
+
+    private fun ensureNetworkCallbackRegistered() {
+        if (networkCallbackRegistered) return
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            cm.registerNetworkCallback(req, networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(networkCallback)
+        }
+        networkCallbackRegistered = false
+    }
+
+    private fun ensureWorkerDataServersRunning(
+        identity: EphemeralTlsIdentity,
+        bindAddress: java.net.InetAddress,
+        shardDir: File
+    ) {
+        if (tensorServer == null) {
+            val tServer = TensorWorkerServer(
+                tlsIdentity = identity,
+                bindAddress = bindAddress,
+                port = 0,
+                onForwardRequest = { packet ->
+                    val handle = nativeHandle
+                    require(handle > 0L) { "Worker shard not loaded in mmap yet" }
+                    val out = NativeInferenceBridge.forwardLayers(
+                        handle = handle,
+                        inputActivation = packet.payload,
+                        seqPos = packet.seqPos,
+                        chunkLen = packet.chunkLen,
+                        useInt8 = packet.precision == ActivationPrecision.INT8
+                    )
+                    val count = tokensProcessedCounter.addAndGet(packet.chunkLen.toLong())
+                    val nativeTel = NativeInferenceBridge.getShardTelemetry(handle)
+                    _state.update {
+                        it.copy(
+                            connectionState = NodeConnectionState.PROCESSING,
+                            tokensProcessed = count,
+                            kvCachedTokens = nativeTel.kvCachedTokens,
+                            kvMaxTokens = nativeTel.kvMaxTokens,
+                            lastForwardMs = nativeTel.lastForwardMs
+                        )
+                    }
+                    out
+                }
+            )
+            tServer.start(scope)
+            tensorServer = tServer
+        }
+
+        if (transferServer == null) {
+            val mServer = ModelTransferChannel.ShardReceiverServer(
+                tlsIdentity = identity,
+                bindAddress = bindAddress,
+                port = 0,
+                shardDirectory = shardDir,
+                onProgress = { progress ->
+                    _state.update {
+                        it.copy(
+                            connectionState = NodeConnectionState.RECEIVING_SHARD,
+                            transferProgress = progress,
+                            statusMessage = "Receiving GGUF shard (${(progress * 100).toInt()}%)…"
+                        )
+                    }
+                },
+                onShardVerified = { file, startLayer, endLayer, sha256 ->
+                    onShardReceivedAndVerified(file, startLayer, endLayer, sha256, alreadyCached = false)
+                }
+            )
+            mServer.start(scope)
+            transferServer = mServer
+        }
+    }
+
+    private suspend fun handleControlMessage(msg: ControlMessage, shardDir: File) {
+        when (msg) {
+            is ControlMessage.ShardPlanAssign -> {
+                pendingPlan = msg
+                val a = msg.assignment
+                val safeNode = a.nodeId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+                val cachedShardFile = File(shardDir, "${safeNode}_L${a.startLayer}_L${a.endLayer}.shard")
+
+                // Fast-path #1 (<1 ms): exact verified shard is ALREADY memory-mapped in RAM!
+                val currentHandle = nativeHandle
+                val curState = _state.value
+                if (
+                    currentHandle > 0L &&
+                    a.expectedSha256.isNotBlank() &&
+                    curState.verifiedSha256.equals(a.expectedSha256, ignoreCase = true) &&
+                    curState.assignment?.startLayer == a.startLayer &&
+                    curState.assignment.endLayer == a.endLayer
+                ) {
+                    val mmapBytes = NativeInferenceBridge.getShardTelemetry(currentHandle).mmapBytes
+                    sendControl(
+                        ControlMessage.ShardVerifiedAck(
+                            nodeId = this.nodeId,
+                            startLayer = a.startLayer,
+                            endLayer = a.endLayer,
+                            verified = true,
+                            actualSha256 = curState.verifiedSha256,
+                            mmapBytes = mmapBytes,
+                            errorMessage = "",
+                            alreadyCachedOnWorker = true
+                        )
+                    )
+                    _state.update {
+                        it.copy(
+                            connectionState = NodeConnectionState.READY,
+                            isAutoReconnecting = false,
+                            assignedModelName = msg.modelName,
+                            assignment = a,
+                            transferProgress = 1f,
+                            statusMessage = "Ready — L${a.startLayer}–L${a.endLayer} active in RAM & SHA-256 verified"
+                        )
+                    }
+                    return
+                }
+
+                // Fast-path #2 (<10 ms via .sha256 sidecar): identical shard is already verified on local UFS flash!
+                if (ModelTransferChannel.verifyCachedShardFast(cachedShardFile, a.transferBytes, a.expectedSha256)) {
+                    Log.i("EdgeMeshWorker", "Reusing cached verified shard ${a.layerLabel} on reconnect!")
+                    _state.update {
+                        it.copy(
+                            assignedModelName = msg.modelName,
+                            assignment = a,
+                            transferProgress = 1f
+                        )
+                    }
+                    onShardReceivedAndVerified(
+                        file = cachedShardFile,
+                        startLayer = a.startLayer,
+                        endLayer = a.endLayer,
+                        sha256 = a.expectedSha256.lowercase(),
+                        alreadyCached = true
+                    )
+                    return
+                }
+
+                // Cache miss: notify Primary immediately (<2 ms) so Port C streaming starts without waiting
+                _state.update {
+                    it.copy(
+                        connectionState = NodeConnectionState.RECEIVING_SHARD,
+                        assignedModelName = msg.modelName,
+                        assignment = a,
+                        transferProgress = 0f,
+                        statusMessage = "Assigned ${a.layerLabel} (${a.layerCount} layers) — receiving weights…"
+                    )
+                }
+                sendControl(
+                    ControlMessage.ShardVerifiedAck(
+                        nodeId = this.nodeId,
+                        startLayer = a.startLayer,
+                        endLayer = a.endLayer,
+                        verified = false,
+                        actualSha256 = "",
+                        mmapBytes = 0L,
+                        errorMessage = "CACHE_MISS",
+                        alreadyCachedOnWorker = false
+                    )
+                )
+            }
+
+            is ControlMessage.HeartbeatPing -> {
+                val snap = profiler.sampleLiveTelemetry(
+                    nodeId = this.nodeId,
+                    nativeHandle = nativeHandle,
+                    rttLatencyMs = 0.0,
+                    tokensProcessed = tokensProcessedCounter.get(),
+                    memoryPressureTrimmed = memoryPressureTrimmed
+                )
+                _state.update {
+                    it.copy(
+                        telemetry = snap,
+                        isAutoReconnecting = false,
+                        kvCachedTokens = snap.kvCachedTokens,
+                        kvMaxTokens = snap.kvMaxTokens,
+                        connectionState = if (it.connectionState == NodeConnectionState.PROCESSING) {
+                            NodeConnectionState.READY
+                        } else it.connectionState
+                    )
+                }
+                sendControl(
+                    ControlMessage.HeartbeatPong(
+                        sequence = msg.sequence,
+                        echoSentAtMs = msg.sentAtMs,
+                        telemetry = snap
+                    )
+                )
+            }
+
+            is ControlMessage.KvCacheCommand -> {
+                val h = nativeHandle
+                if (h > 0L) {
+                    when (msg.action) {
+                        ControlMessage.KvAction.RESET -> NativeInferenceBridge.resetKvCache(h)
+                        ControlMessage.KvAction.SHRINK -> NativeInferenceBridge.shrinkKvCache(h, msg.newMaxTokens)
+                        ControlMessage.KvAction.EVICT_HALF -> {
+                            val curMax = NativeInferenceBridge.getShardTelemetry(h).kvMaxTokens
+                            NativeInferenceBridge.shrinkKvCache(h, (curMax / 2).coerceAtLeast(256))
+                        }
+                    }
+                    val tel = NativeInferenceBridge.getShardTelemetry(h)
+                    _state.update { it.copy(kvCachedTokens = tel.kvCachedTokens, kvMaxTokens = tel.kvMaxTokens) }
+                }
+            }
+
+            is ControlMessage.ClusterNotice -> {
+                _state.update { it.copy(statusMessage = msg.detail) }
+                if (msg.code == "SHUTDOWN") {
+                    disconnect(clearSavedSession = true)
+                }
+            }
+
+            else -> Unit
+        }
+    }
+
+    private suspend fun onShardReceivedAndVerified(
+        file: File,
+        startLayer: Int,
+        endLayer: Int,
+        sha256: String,
+        alreadyCached: Boolean
+    ) {
+        _state.update {
+            it.copy(
+                connectionState = NodeConnectionState.VERIFYING_SHARD,
+                transferProgress = 1f,
+                statusMessage = if (alreadyCached) {
+                    "Verified cached shard L$startLayer–L$endLayer — mapping memory…"
+                } else {
+                    "SHA-256 verified! Memory-mapping shard via POSIX mmap…"
+                }
+            )
+        }
+        val old = nativeHandle
+        if (old > 0L) {
+            NativeInferenceBridge.unloadShard(old)
+        }
+        val plan = pendingPlan
+        val hiddenDim = plan?.hiddenDim ?: 4096
+        val maxCtx = plan?.assignment?.maxContextTokens ?: 4096
+
+        val handle = NativeInferenceBridge.loadShardMmap(
+            shardPath = file.absolutePath,
+            startLayer = startLayer,
+            endLayer = endLayer,
+            hiddenDim = hiddenDim,
+            maxContextTokens = maxCtx
+        )
+        nativeHandle = handle
+        val loaded = handle > 0L
+        val mmapBytes = if (loaded) NativeInferenceBridge.getShardTelemetry(handle).mmapBytes else 0L
+
+        sendControl(
+            ControlMessage.ShardVerifiedAck(
+                nodeId = this.nodeId,
+                startLayer = startLayer,
+                endLayer = endLayer,
+                verified = loaded,
+                actualSha256 = sha256,
+                mmapBytes = mmapBytes,
+                errorMessage = if (loaded) "" else "POSIX mmap failed on worker",
+                alreadyCachedOnWorker = alreadyCached
+            )
+        )
+
+        _state.update {
+            it.copy(
+                connectionState = if (loaded) NodeConnectionState.READY else NodeConnectionState.FAILED,
+                isAutoReconnecting = false,
+                verifiedSha256 = sha256,
+                mmapBytes = mmapBytes,
+                kvMaxTokens = maxCtx,
+                statusMessage = if (loaded) {
+                    "Ready — L$startLayer–L$endLayer mmap'd & SHA-256 verified"
+                } else {
+                    "Failed to mmap model shard"
+                }
+            )
+        }
+    }
+
+    fun onCriticalMemoryPressure() {
+        val h = nativeHandle
+        if (h > 0L) {
+            val current = NativeInferenceBridge.getShardTelemetry(h).kvMaxTokens
+            val reduced = (current / 2).coerceAtLeast(256)
+            NativeInferenceBridge.shrinkKvCache(h, reduced)
+            memoryPressureTrimmed = true
+            _state.update {
+                it.copy(
+                    kvMaxTokens = reduced,
+                    statusMessage = "OS memory pressure — KV-cache shrunk to $reduced tokens"
+                )
+            }
+        }
+    }
+
+    private suspend fun sendControl(msg: ControlMessage) {
+        controlWriteMutex.withLock {
+            val out = controlOut ?: return
+            ControlFraming.writeFrame(out, msg)
+        }
+    }
+
+    fun disconnect(clearSavedSession: Boolean = true) {
+        stopSupervisorInternal(clearSession = clearSavedSession)
+        _state.update {
+            it.copy(
+                connectionState = NodeConnectionState.DISCONNECTED,
+                isSessionActive = false,
+                isAutoReconnecting = false,
+                statusMessage = "Disconnected"
+            )
+        }
+    }
+
+    private fun stopSupervisorInternal(clearSession: Boolean) {
+        autoReconnectEnabled = false
+        if (clearSession) {
+            unregisterNetworkCallback()
+            sessionStore?.clearActiveSession()
+            val h = nativeHandle
+            nativeHandle = -1L
+            if (h > 0L) NativeInferenceBridge.unloadShard(h)
+        }
+        supervisorJob?.cancel()
+        supervisorJob = null
+        runCatching { controlSocket?.close() }
+        controlSocket = null
+        controlOut = null
+        if (clearSession) {
+            tensorServer?.stop()
+            tensorServer = null
+            transferServer?.stop()
+            transferServer = null
+        }
+    }
+
+    fun destroy() {
+        unregisterNetworkCallback()
+        stopSupervisorInternal(clearSession = false)
+        tensorServer?.stop()
+        tensorServer = null
+        transferServer?.stop()
+        transferServer = null
+        val h = nativeHandle
+        nativeHandle = -1L
+        if (h > 0L) NativeInferenceBridge.unloadShard(h)
+        scope.cancel()
+    }
+}

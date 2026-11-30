@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">EdgeMesh LLM</string>
+    <string name="worker_channel_name">EdgeMesh Worker Engine</string>
+    <string name="worker_channel_desc">Keeps distributed LLM shard execution active without Doze interruption</string>
+    <string name="primary_channel_name">EdgeMesh Cluster Orchestrator</string>
+    <string name="primary_channel_desc">Maintains private Wi-Fi Direct cluster and pipeline coordination</string>
+</resources>

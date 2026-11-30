@@ -1,0 +1,25 @@
+*.iml
+.gradle
+.kotlin/
+/local.properties
+/.idea/
+.DS_Store
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+/app/src/main/cpp/llama_cpp
+
+# Release signing secrets & keystores (never commit)
+secret.md
+*secret*.md
+keystore/
+*.jks
+*.keystore
+*.p12
+keystore.properties
+
+# Play Store assets (excluded from repository)
+play_store_assets/
+play-store-assets/
