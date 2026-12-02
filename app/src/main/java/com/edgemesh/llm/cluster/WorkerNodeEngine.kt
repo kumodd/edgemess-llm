@@ -166,6 +166,41 @@ class WorkerNodeEngine(
         }
     }
 
+    /**
+     * Profiles local hardware and advertises this phone over local DNS-SD so nearby Primary
+     * clusters scanning for compatible inference nodes see its RAM, GFLOPS, and backend.
+     */
+    fun advertiseAvailableWorkerNode() {
+        if (preferLoopback) return
+        scope.launch {
+            val bind = NetworkInterfaceBinder.selectPrivateBindAddress(false)
+            val cap = runCatching {
+                profiler.profileDevice(
+                    nodeId = this@WorkerNodeEngine.nodeId,
+                    role = DeviceRole.WORKER,
+                    hostAddress = bind.address.hostAddress.orEmpty(),
+                    benchmarkDurationMs = 80
+                ).let { c ->
+                    if (!displayNameOverride.isNullOrBlank()) c.copy(deviceName = displayNameOverride) else c
+                }
+            }.getOrNull() ?: return@launch
+
+            _state.update {
+                it.copy(
+                    deviceName = cap.deviceName,
+                    capability = it.capability ?: cap
+                )
+            }
+            wifiManager?.advertiseWorkerNodePresence(
+                nodeId = this@WorkerNodeEngine.nodeId,
+                deviceName = cap.deviceName,
+                availableRamBytes = cap.availableRamBytes,
+                gflops = cap.benchmarkGflops,
+                backend = cap.resolvedBackend
+            )
+        }
+    }
+
     fun connectToPrimary(
         payload: PairingPayload,
         restoredIdentity: EphemeralTlsIdentity? = null,
@@ -665,9 +700,27 @@ class WorkerNodeEngine(
             }
 
             is ControlMessage.ClusterNotice -> {
-                _state.update { it.copy(statusMessage = msg.detail) }
-                if (msg.code == "SHUTDOWN") {
-                    disconnect(clearSavedSession = true)
+                when (msg.code) {
+                    "SHUTDOWN", "DISCONNECT_BY_PRIMARY" -> {
+                        _state.update { it.copy(statusMessage = msg.detail) }
+                        disconnect(clearSavedSession = true)
+                    }
+                    "SET_IDLE" -> {
+                        val old = nativeHandle
+                        nativeHandle = -1L
+                        if (old > 0L) NativeInferenceBridge.unloadShard(old)
+                        _state.update {
+                            it.copy(
+                                connectionState = NodeConnectionState.AUTHENTICATED,
+                                assignment = null,
+                                mmapBytes = 0L,
+                                statusMessage = msg.detail.ifBlank { "Connected — Idle Standby (0 layers assigned)" }
+                            )
+                        }
+                    }
+                    else -> {
+                        _state.update { it.copy(statusMessage = msg.detail) }
+                    }
                 }
             }
 

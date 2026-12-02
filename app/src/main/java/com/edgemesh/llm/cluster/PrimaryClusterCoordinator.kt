@@ -11,16 +11,20 @@ import com.edgemesh.llm.model.AlertSeverity
 import com.edgemesh.llm.model.ChatAttachment
 import com.edgemesh.llm.model.ChatMessage
 import com.edgemesh.llm.model.ClusterAlert
+import com.edgemesh.llm.model.ClusterConfig
 import com.edgemesh.llm.model.ClusterHealthSummary
 import com.edgemesh.llm.model.ClusterNodeState
+import com.edgemesh.llm.model.ClusterSizingRecommendation
 import com.edgemesh.llm.model.ClusterStage
 import com.edgemesh.llm.model.DeviceCapability
 import com.edgemesh.llm.model.DeviceRole
+import com.edgemesh.llm.model.DiscoveredPeerNode
 import com.edgemesh.llm.model.DownloadStatus
 import com.edgemesh.llm.model.GgufModelMetadata
 import com.edgemesh.llm.model.InferenceSettings
 import com.edgemesh.llm.model.ModelDownloadProgress
 import com.edgemesh.llm.model.NodeConnectionState
+import com.edgemesh.llm.model.NodeParticipationMode
 import com.edgemesh.llm.model.NodeTelemetrySnapshot
 import com.edgemesh.llm.model.PerformanceSample
 import com.edgemesh.llm.model.ShardAssignment
@@ -92,6 +96,10 @@ class PrimaryClusterCoordinator(
         val isLoopbackTestbed: Boolean = false,
         val pairingPayload: PairingPayload? = null,
         val nodes: List<ClusterNodeState> = emptyList(),
+        val discoveredPeers: List<DiscoveredPeerNode> = emptyList(),
+        val clusterConfig: ClusterConfig = ClusterConfig(),
+        val sizingRecommendation: ClusterSizingRecommendation = ClusterSizingRecommendation(),
+        val pendingReconfigurationNeeded: Boolean = false,
         val selectedModel: GgufModelMetadata? = null,
         val availableModels: List<GgufModelMetadata> = emptyList(),
         val shardPlan: ShardPlanner.ShardPlanResult? = null,
@@ -142,6 +150,7 @@ class PrimaryClusterCoordinator(
     val profiler = CapabilityProfiler(appContext)
     val partitioner = ModelPartitioner(appContext)
     val attachmentProcessor = AttachmentProcessor(appContext)
+    val deviceRegistry = DynamicDeviceRegistry()
 
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         android.util.Log.e("EdgeMeshCluster", "Handled background coordinator coroutine error", throwable)
@@ -163,6 +172,59 @@ class PrimaryClusterCoordinator(
                         downloads = dlMap,
                         freeModelStorageBytes = freeBytes
                     )
+                }
+            }
+        }
+        scope.launch {
+            wifiManager.discoveredPeers.collect { peers ->
+                val cur = _state.value
+                if (cur.stage != ClusterStage.IDLE && !cur.isLoopbackTestbed) {
+                    val primaryName = cur.nodes.firstOrNull { it.role == DeviceRole.PRIMARY }?.deviceName.orEmpty()
+                    deviceRegistry.syncFromNetworkDiscovery(
+                        rawPeers = peers,
+                        ownClusterId = cur.clusterId,
+                        ownDeviceName = primaryName
+                    )
+                }
+            }
+        }
+        scope.launch {
+            deviceRegistry.snapshot.collect { snap ->
+                _state.update { cur ->
+                    if (cur.stage == ClusterStage.IDLE && snap.nodes.isEmpty()) {
+                        cur
+                    } else {
+                        val online = snap.nodes.filter { it.isOnline }
+                        val rec = ClusterBenchmarkAdvisor.evaluateCluster(
+                            onlineNodes = online,
+                            model = cur.selectedModel,
+                            config = cur.clusterConfig,
+                            precision = cur.settings.activationPrecision,
+                            requestedContextTokens = cur.settings.maxContextTokens,
+                            thermalCooldownMs = thermalCooldownMs
+                        )
+                        val avgThroughput = online
+                            .filter { it.role == DeviceRole.WORKER }
+                            .map { it.effectiveThroughputMbps }
+                            .takeIf { it.isNotEmpty() }
+                            ?.average() ?: 0.0
+                        cur.copy(
+                            nodes = snap.nodes,
+                            discoveredPeers = snap.discoveredPeers,
+                            sizingRecommendation = rec,
+                            health = cur.health.copy(
+                                activeNodeCount = snap.activeInferenceCount,
+                                discoveredCount = snap.totalDiscoveredCount,
+                                connectedCount = snap.connectedCount,
+                                idleNodeCount = snap.idleCount,
+                                disconnectedCount = snap.disconnectedCount,
+                                recommendedClusterSize = rec.recommendedClusterSize,
+                                maxConfiguredDevices = cur.clusterConfig.maxDevices,
+                                aggregateThroughputMbps = avgThroughput,
+                                totalClusterRamBytes = online.sumOf { it.capability.availableRamBytes }
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -321,17 +383,30 @@ class PrimaryClusterCoordinator(
             ?: allModels.firstOrNull()
         val freeStorage = partitioner.getFreeModelStorageBytes()
 
+        val restoredConfig = restoredSession?.clusterConfig ?: ClusterConfig()
         val initialPlan = selected?.let {
             ShardPlanner.computePlan(
                 nodes = listOf(primaryCap),
                 model = it,
-                requestedContextTokens = _state.value.settings.maxContextTokens
+                requestedContextTokens = _state.value.settings.maxContextTokens,
+                maxDevices = restoredConfig.maxDevices
             )
         }
 
         if (restoredSession != null && restoredSession.lastVerifiedAssignments.isNotEmpty()) {
             savedTopologyAssignments = restoredSession.lastVerifiedAssignments
         }
+
+        deviceRegistry.clear()
+        deviceRegistry.registerOrUpdateNode(primaryNode, preserveParticipationIfPresent = false)
+
+        val initialRec = ClusterBenchmarkAdvisor.evaluateCluster(
+            onlineNodes = listOf(primaryNode),
+            model = selected,
+            config = restoredConfig,
+            precision = _state.value.settings.activationPrecision,
+            requestedContextTokens = _state.value.settings.maxContextTokens
+        )
 
         sessionStore?.savePrimarySession(
             ClusterSessionStore.PersistedPrimarySession(
@@ -345,7 +420,8 @@ class PrimaryClusterCoordinator(
                 certificateBase64 = identity.encodeCertificateBase64(),
                 pinnedWorkerFingerprints = identity.exportPinnedPeers(),
                 lastVerifiedAssignments = savedTopologyAssignments,
-                messages = restoredSession?.messages.orEmpty()
+                messages = restoredSession?.messages.orEmpty(),
+                clusterConfig = restoredConfig
             )
         )
 
@@ -356,6 +432,10 @@ class PrimaryClusterCoordinator(
                 isLoopbackTestbed = preferLoopbackTestbed,
                 pairingPayload = payload,
                 nodes = listOf(primaryNode),
+                discoveredPeers = emptyList(),
+                clusterConfig = restoredConfig,
+                sizingRecommendation = initialRec,
+                pendingReconfigurationNeeded = false,
                 selectedModel = selected,
                 availableModels = allModels,
                 freeModelStorageBytes = freeStorage,
@@ -365,15 +445,21 @@ class PrimaryClusterCoordinator(
                 alerts = emptyList(),
                 health = it.health.copy(
                     activeNodeCount = 1,
+                    connectedCount = 1,
+                    discoveredCount = 1,
+                    idleNodeCount = 0,
+                    disconnectedCount = 0,
+                    recommendedClusterSize = initialRec.recommendedClusterSize,
+                    maxConfiguredDevices = restoredConfig.maxDevices,
                     totalClusterRamBytes = primaryCap.availableRamBytes,
                     boundInterface = bindInfo.interfaceName,
                     wifiBandLabel = wifiManager.networkState.value.wifiBandLabel,
                     isOfflineVerified = true
                 ),
                 statusBanner = if (preferLoopbackTestbed) {
-                    "Local 3-Node Loopback Testbed starting (TLS 1.3 + SPAKE2 on 127.0.0.1)…"
+                    "Dynamic Multi-Node Loopback Testbed starting (TLS 1.3 + SPAKE2 on 127.0.0.1)…"
                 } else {
-                    "Cluster $clusterId active on $hostIp — scan QR or enter PIN $pin on 1–2 Supporting devices"
+                    "Cluster $clusterId active on $hostIp — scan QR or enter PIN $pin on Supporting phones (up to ${restoredConfig.maxDevices} devices)"
                 }
             )
         }
@@ -441,6 +527,60 @@ class PrimaryClusterCoordinator(
         }
     }
 
+    /**
+     * Spawns an additional real TLS 1.3 + SPAKE2 WorkerNodeEngine in Loopback Testbed mode so users
+     * can scale from 3 up to 4, 5, 8, 10, or 15+ heterogeneous nodes dynamically on a single phone.
+     */
+    fun spawnAdditionalLoopbackWorker() {
+        val cur = _state.value
+        val payload = cur.pairingPayload ?: return
+        if (!cur.isLoopbackTestbed) return
+
+        scope.launch {
+            val nextIdx = synchronized(localTestbedWorkers) { localTestbedWorkers.size + 1 }
+            val catalogProfiles = listOf(
+                Triple("OnePlus 12 Worker", 5_100_000_000L, 1.14),
+                Triple("Xiaomi 14 Pro Worker", 4_600_000_000L, 1.08),
+                Triple("Moto Edge 70 Worker", 3_600_000_000L, 0.91),
+                Triple("Vivo X100 Worker", 4_400_000_000L, 1.02),
+                Triple("Nothing Phone (2a) Worker", 3_100_000_000L, 0.82),
+                Triple("ROG Phone 8 Worker", 6_200_000_000L, 1.24),
+                Triple("Galaxy A55 Worker", 2_900_000_000L, 0.74),
+                Triple("Pixel 9 Pro Worker", 5_400_000_000L, 1.16)
+            )
+            val (modelLabel, ramOverride, scoreMult) = catalogProfiles[(nextIdx - 1) % catalogProfiles.size]
+            val worker = WorkerNodeEngine(
+                context = appContext,
+                nodeId = "worker-node-$nextIdx",
+                displayNameOverride = "$modelLabel (Node $nextIdx)",
+                preferLoopback = true
+            )
+            synchronized(localTestbedWorkers) {
+                localTestbedWorkers.add(worker)
+            }
+            worker.connectToPrimary(payload) { cap ->
+                val adjustedGflops = (cap.benchmarkGflops * scoreMult).coerceAtLeast(6.0)
+                cap.copy(
+                    availableRamBytes = ramOverride,
+                    totalRamBytes = maxOf(ramOverride * 2, 8_000_000_000L),
+                    benchmarkGflops = adjustedGflops,
+                    batteryPercent = (88 - (nextIdx * 3) % 28).coerceIn(45, 95),
+                    batteryTempCelsius = 32.8f + (nextIdx % 4) * 0.7f,
+                    thermalStatus = ThermalLevel.NOMINAL,
+                    capabilityScore = CapabilityProfiler.computeCapabilityScore(
+                        gflops = adjustedGflops,
+                        availableRamBytes = ramOverride,
+                        supportsVulkan = cap.supportsVulkan,
+                        thermalLevel = ThermalLevel.NOMINAL,
+                        thermalHeadroom = 0.2f,
+                        batteryPercent = 82,
+                        isCharging = false
+                    )
+                )
+            }
+        }
+    }
+
     private fun startControlAcceptLoop(
         server: SSLServerSocket,
         identity: EphemeralTlsIdentity,
@@ -488,13 +628,15 @@ class PrimaryClusterCoordinator(
             val hello = ControlFraming.readFrame(inp) as? ControlMessage.Spake2Hello
                 ?: throw SecurityException("Expected SPAKE2 hello")
 
-            // Enforce hard 3-device maximum (1 Primary + 2 Workers per BRD 3.2)
-            if (workerLinks.size >= ShardPlanner.MAX_CLUSTER_DEVICES - 1 && !workerLinks.containsKey(hello.nodeId)) {
+            // Dynamic configurable cluster limit (no hardcoded 3-device cap; supports 2–15+ phones + idle standby spares)
+            val cfg = _state.value.clusterConfig
+            val hardSocketCeiling = maxOf(cfg.configurableUpperBound, cfg.maxDevices * 2)
+            if (workerLinks.size >= hardSocketCeiling && !workerLinks.containsKey(hello.nodeId)) {
                 ControlFraming.writeFrame(
                     out,
                     ControlMessage.PairingResult(
                         accepted = false,
-                        reason = "Cluster full (maximum 3 smartphones supported in v1.0)"
+                        reason = "Cluster connection ceiling ($hardSocketCeiling devices) reached — increase max devices in Cluster Settings"
                     )
                 )
                 return
@@ -579,10 +721,14 @@ class PrimaryClusterCoordinator(
             registeredNodeId = hello.nodeId
             registeredLink = link
 
-            val priorNode = _state.value.nodes.find { it.nodeId == hello.nodeId }
+            val priorNode = deviceRegistry.getNode(hello.nodeId) ?: _state.value.nodes.find { it.nodeId == hello.nodeId }
             val savedAssign = priorNode?.shardAssignment
                 ?: savedTopologyAssignments.find { it.nodeId == hello.nodeId }
-            val workerNodeState = ClusterNodeState(
+            val initialThroughputGuess = if (verify.capability.wifiLinkSpeedMbps > 0) {
+                verify.capability.wifiLinkSpeedMbps * 0.55
+            } else 0.0
+
+            val provisionalNode = ClusterNodeState(
                 nodeId = hello.nodeId,
                 deviceName = hello.deviceName,
                 role = DeviceRole.WORKER,
@@ -595,42 +741,143 @@ class PrimaryClusterCoordinator(
                 shardAssignment = savedAssign,
                 lastHeartbeatMs = System.currentTimeMillis(),
                 tlsCipherSuite = cipher,
-                certFingerprintShort = peerCertFp.take(16).chunked(4).joinToString(":")
+                certFingerprintShort = peerCertFp.take(16).chunked(4).joinToString(":"),
+                participationMode = priorNode?.participationMode ?: NodeParticipationMode.ACTIVE,
+                networkThroughputMbps = priorNode?.networkThroughputMbps?.takeIf { it > 0.0 } ?: initialThroughputGuess
             )
 
+            deviceRegistry.registerOrUpdateNode(provisionalNode, preserveParticipationIfPresent = false)
+
+            val curSnap = _state.value
+            val onlineNow = deviceRegistry.getOnlineNodes()
+            val sizingRec = ClusterBenchmarkAdvisor.evaluateCluster(
+                onlineNodes = onlineNow,
+                model = curSnap.selectedModel,
+                config = curSnap.clusterConfig,
+                precision = curSnap.settings.activationPrecision,
+                requestedContextTokens = curSnap.settings.maxContextTokens,
+                thermalCooldownMs = thermalCooldownMs
+            )
+
+            val currentActiveCountBeforeDecision = onlineNow.count { it.nodeId != hello.nodeId && it.isActiveParticipant }
+            val resolvedMode = when {
+                priorNode != null && priorNode.participationMode == NodeParticipationMode.IDLE_STANDBY ->
+                    NodeParticipationMode.IDLE_STANDBY
+                currentActiveCountBeforeDecision >= curSnap.clusterConfig.maxDevices ->
+                    NodeParticipationMode.IDLE_STANDBY
+                priorNode != null && savedAssign != null ->
+                    NodeParticipationMode.ACTIVE
+                curSnap.clusterConfig.autoSelectOptimalDevices ->
+                    if (hello.nodeId in sizingRec.optimalNodeIds) NodeParticipationMode.ACTIVE else NodeParticipationMode.IDLE_STANDBY
+                else ->
+                    NodeParticipationMode.ACTIVE
+            }
+
+            if (resolvedMode == NodeParticipationMode.IDLE_STANDBY) {
+                deviceRegistry.setParticipationMode(hello.nodeId, NodeParticipationMode.IDLE_STANDBY)
+                runCatching {
+                    link.sendControl(
+                        ControlMessage.ClusterNotice(
+                            code = "SET_IDLE",
+                            detail = "Connected in Idle Standby (recommended cluster size: ${sizingRec.recommendedClusterSize} phones)"
+                        )
+                    )
+                }
+            }
+
             val wasAlreadyReady = _state.value.stage == ClusterStage.READY || _state.value.stage == ClusterStage.INFERRING
+            val isCurrentlyGenerating = _state.value.isGenerating
 
             _state.update { current ->
-                val updatedNodes = (current.nodes.filterNot { it.nodeId == hello.nodeId } + workerNodeState)
-                val replanned = if (wasAlreadyReady && current.shardPlan != null && savedAssign != null) {
+                val latestNodes = deviceRegistry.getNodes()
+                val activeCaps = latestNodes.filter { it.isActiveParticipant }.map { it.capability }
+                val measuredMap = latestNodes.filter { it.measuredLayerExecMs > 0.05 }.associate { it.nodeId to it.measuredLayerExecMs }
+                val replanned = if (wasAlreadyReady && current.shardPlan != null) {
                     current.shardPlan
                 } else {
-                    current.selectedModel?.let { model ->
+                    current.selectedModel?.takeIf { activeCaps.isNotEmpty() }?.let { model ->
                         ShardPlanner.computePlan(
-                            nodes = updatedNodes.map { it.capability },
+                            nodes = activeCaps,
                             model = model,
-                            requestedContextTokens = current.settings.maxContextTokens
+                            requestedContextTokens = current.settings.maxContextTokens,
+                            maxDevices = current.clusterConfig.maxDevices,
+                            measuredLayerExecMsByNode = measuredMap
                         )
                     }
                 }
+                val updatedRec = ClusterBenchmarkAdvisor.evaluateCluster(
+                    onlineNodes = latestNodes.filter { it.isOnline },
+                    model = current.selectedModel,
+                    config = current.clusterConfig,
+                    precision = current.settings.activationPrecision,
+                    requestedContextTokens = current.settings.maxContextTokens,
+                    thermalCooldownMs = thermalCooldownMs
+                )
+                val clearedAlerts = current.alerts.filterNot {
+                    it.id == "disconnect-${hello.nodeId}" || it.id == "latency-guard"
+                }
+                val finalAlerts = if (updatedRec.addingDeviceIncreasesLatency && !updatedRec.latencyWarningMessage.isNullOrBlank()) {
+                    clearedAlerts + ClusterAlert(
+                        id = "latency-guard",
+                        severity = AlertSeverity.INFO,
+                        title = if (resolvedMode == NodeParticipationMode.IDLE_STANDBY) {
+                            "${hello.deviceName} Kept in Idle Standby"
+                        } else {
+                            "Extra Hop Latency Notice"
+                        },
+                        message = updatedRec.latencyWarningMessage,
+                        affectedNodeId = hello.nodeId,
+                        actionLabel = if (resolvedMode == NodeParticipationMode.IDLE_STANDBY) {
+                            "Force Activate"
+                        } else {
+                            "Use Recommended (${updatedRec.recommendedClusterSize} Phones)"
+                        },
+                        actionType = if (resolvedMode == NodeParticipationMode.IDLE_STANDBY) {
+                            AlertActionType.ACTIVATE_IDLE_NODE
+                        } else {
+                            AlertActionType.APPLY_RECOMMENDED_CLUSTER
+                        }
+                    )
+                } else {
+                    clearedAlerts
+                }
+
+                val connectedNow = latestNodes.count { it.isOnline }
+                val activeNow = latestNodes.count { it.isActiveParticipant }
+                val idleNow = latestNodes.count { it.isIdleStandby }
+
                 current.copy(
-                    nodes = updatedNodes,
+                    nodes = latestNodes,
                     shardPlan = replanned,
-                    alerts = current.alerts.filterNot { it.id == "disconnect-${hello.nodeId}" },
+                    sizingRecommendation = updatedRec,
+                    pendingReconfigurationNeeded = current.pendingReconfigurationNeeded ||
+                        (wasAlreadyReady && isCurrentlyGenerating && resolvedMode == NodeParticipationMode.ACTIVE),
+                    alerts = finalAlerts,
                     health = current.health.copy(
-                        activeNodeCount = updatedNodes.count { it.connectionState != NodeConnectionState.DISCONNECTED },
-                        totalClusterRamBytes = updatedNodes.sumOf { it.capability.availableRamBytes },
+                        activeNodeCount = activeNow,
+                        connectedCount = connectedNow,
+                        idleNodeCount = idleNow,
+                        recommendedClusterSize = updatedRec.recommendedClusterSize,
+                        maxConfiguredDevices = current.clusterConfig.maxDevices,
+                        totalClusterRamBytes = latestNodes.filter { it.isOnline }.sumOf { it.capability.availableRamBytes },
                         peakNodeEstimatedRamBytes = replanned?.peakEstimatedRamBytes ?: 0L,
                         activeCipherSuite = cipher
                     ),
-                    statusBanner = "${hello.deviceName} connected (${updatedNodes.count { it.connectionState != NodeConnectionState.DISCONNECTED }}/3 devices online)"
+                    statusBanner = when {
+                        resolvedMode == NodeParticipationMode.IDLE_STANDBY ->
+                            "${hello.deviceName} connected as Idle Standby ($activeNow active, $idleNow idle)"
+                        wasAlreadyReady && isCurrentlyGenerating ->
+                            "${hello.deviceName} connected — will rebalance safely after current generation finishes"
+                        else ->
+                            "${hello.deviceName} connected ($connectedNow online • $activeNow active / ${current.clusterConfig.maxDevices} max)"
+                    }
                 )
             }
 
             persistCoordinatorProgress()
 
-            // If cluster is already live in Chat, hot-attach this worker automatically in background!
-            if (wasAlreadyReady && provisioningNodes.add(hello.nodeId)) {
+            // Only hot-attach when cluster is READY, NOT actively generating tokens, and node is ACTIVE!
+            if (wasAlreadyReady && !isCurrentlyGenerating && resolvedMode == NodeParticipationMode.ACTIVE && provisioningNodes.add(hello.nodeId)) {
                 scope.launch {
                     try {
                         hotAttachWorkerToReadyCluster(hello.nodeId, link, identity)
@@ -718,6 +965,9 @@ class PrimaryClusterCoordinator(
                     updateNodeState(assignment.nodeId) { it.copy(connectionState = NodeConnectionState.AUTHENTICATED) }
                     return@withContext false
                 }
+                if (transferRes.throughputMbps > 0.0) {
+                    deviceRegistry.recordMeasuredThroughput(assignment.nodeId, transferRes.throughputMbps)
+                }
                 updateNodeState(assignment.nodeId) {
                     it.copy(connectionState = NodeConnectionState.VERIFYING_SHARD, transferProgress = 1f)
                 }
@@ -754,11 +1004,19 @@ class PrimaryClusterCoordinator(
         link: WorkerLink,
         identity: EphemeralTlsIdentity
     ) = topologySyncMutex.withLock {
+        // Never redistribute model weights mid-token-generation
+        if (_state.value.isGenerating) {
+            _state.update { it.copy(pendingReconfigurationNeeded = true) }
+            return@withLock
+        }
+
         val current = _state.value
         val model = current.selectedModel ?: return@withLock
         val modelFile = partitioner.ensureModelFileMaterialized(model)
         if (!modelFile.exists()) return@withLock
         if (workerLinks[workerNodeId] !== link) return@withLock
+        val nodeEntry = deviceRegistry.getNode(workerNodeId)
+        if (nodeEntry?.participationMode == NodeParticipationMode.IDLE_STANDBY) return@withLock
 
         val knownSaved = savedTopologyAssignments.find { it.nodeId == workerNodeId && it.expectedSha256.isNotBlank() }
             ?: current.nodes.find { it.nodeId == workerNodeId }?.shardAssignment?.takeIf { it.expectedSha256.isNotBlank() }
@@ -814,15 +1072,18 @@ class PrimaryClusterCoordinator(
             delay(500L)
         }
 
-        // Brand-new Worker joining an already-READY cluster -> compute contiguous split & provision ALL connected nodes
-        val healthy = _state.value.nodes.filter {
+        // Brand-new ACTIVE Worker joining an already-READY cluster (between sessions) -> compute contiguous split & provision ACTIVE nodes
+        val activeHealthy = _state.value.nodes.filter {
             it.role == DeviceRole.PRIMARY ||
-                (it.connectionState != NodeConnectionState.DISCONNECTED && workerLinks.containsKey(it.nodeId))
+                (it.isActiveParticipant && workerLinks.containsKey(it.nodeId))
         }
+        val measuredMap = activeHealthy.filter { it.measuredLayerExecMs > 0.05 }.associate { it.nodeId to it.measuredLayerExecMs }
         val rawPlan = ShardPlanner.computePlan(
-            nodes = healthy.map { it.capability },
+            nodes = activeHealthy.map { it.capability },
             model = model,
-            requestedContextTokens = current.settings.maxContextTokens
+            requestedContextTokens = current.settings.maxContextTokens,
+            maxDevices = current.clusterConfig.maxDevices,
+            measuredLayerExecMsByNode = measuredMap
         )
         val withSums = partitioner.attachShardChecksums(modelFile, rawPlan.assignments)
         savedTopologyAssignments = withSums
@@ -886,47 +1147,97 @@ class PrimaryClusterCoordinator(
         val modelFile = partitioner.ensureModelFileMaterialized(model)
         if (!modelFile.exists()) return@withContext false
 
-        val healthyNodes = current.nodes.filter {
+        val allOnlineNodes = current.nodes.filter {
             it.role == DeviceRole.PRIMARY ||
-                (it.connectionState != NodeConnectionState.DISCONNECTED && workerLinks.containsKey(it.nodeId))
+                (it.isOnline && workerLinks.containsKey(it.nodeId))
         }
-        if (healthyNodes.isEmpty()) return@withContext false
+        if (allOnlineNodes.isEmpty()) return@withContext false
+
+        // When autoSelectOptimalDevices is active during fresh setup/failover, align ACTIVE vs IDLE_STANDBY with advisor
+        if (current.clusterConfig.autoSelectOptimalDevices) {
+            val rec = ClusterBenchmarkAdvisor.evaluateCluster(
+                onlineNodes = allOnlineNodes,
+                model = model,
+                config = current.clusterConfig,
+                precision = current.settings.activationPrecision,
+                requestedContextTokens = current.settings.maxContextTokens,
+                thermalCooldownMs = thermalCooldownMs
+            )
+            val optSet = rec.optimalNodeIds.toSet()
+            for (n in allOnlineNodes) {
+                if (n.role == DeviceRole.WORKER) {
+                    val targetMode = if (n.nodeId in optSet) NodeParticipationMode.ACTIVE else NodeParticipationMode.IDLE_STANDBY
+                    if (n.participationMode != targetMode) {
+                        deviceRegistry.setParticipationMode(n.nodeId, targetMode)
+                    }
+                    if (targetMode == NodeParticipationMode.IDLE_STANDBY) {
+                        runCatching {
+                            workerLinks[n.nodeId]?.sendControl(
+                                ControlMessage.ClusterNotice("SET_IDLE", "Standing by (recommended cluster size: ${rec.recommendedClusterSize} phones)")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val healthyNodes = deviceRegistry.getNodes().filter {
+            it.role == DeviceRole.PRIMARY ||
+                (it.isActiveParticipant && workerLinks.containsKey(it.nodeId))
+        }.ifEmpty { listOf(allOnlineNodes.first()) }
 
         _state.update {
             it.copy(
                 stage = if (isFailover) ClusterStage.RECOVERING_FAILOVER else ClusterStage.DISTRIBUTING_MODEL,
+                pendingReconfigurationNeeded = false,
                 statusBanner = if (isFailover) {
-                    "Re-allocating model shards across ${healthyNodes.size} surviving devices…"
+                    "Re-allocating model shards across ${healthyNodes.size} active device(s)…"
                 } else {
-                    "Computing proportional layer split & SHA-256 digests…"
+                    "Computing execution-balanced layer split & SHA-256 digests across ${healthyNodes.size} device(s)…"
                 }
             )
         }
 
+        val measuredMap = healthyNodes.filter { it.measuredLayerExecMs > 0.05 }.associate { it.nodeId to it.measuredLayerExecMs }
         val rawPlan = ShardPlanner.computePlan(
             nodes = healthyNodes.map { it.capability },
             model = model,
             requestedContextTokens = current.settings.maxContextTokens,
-            isFailoverMode = isFailover
+            isFailoverMode = isFailover,
+            maxDevices = current.clusterConfig.maxDevices,
+            measuredLayerExecMsByNode = measuredMap
         )
         val verifiedAssignments = partitioner.attachShardChecksums(modelFile, rawPlan.assignments)
         val plan = rawPlan.copy(assignments = verifiedAssignments)
+
+        deviceRegistry.updateAllNodes { node ->
+            val a = verifiedAssignments.find { it.nodeId == node.nodeId }
+            if (a != null) {
+                node.copy(
+                    participationMode = NodeParticipationMode.ACTIVE,
+                    shardAssignment = a,
+                    connectionState = NodeConnectionState.RECEIVING_SHARD,
+                    transferProgress = 0f,
+                    shardVerifiedSha256 = false
+                )
+            } else if (node.role == DeviceRole.WORKER && node.isOnline) {
+                node.copy(
+                    participationMode = NodeParticipationMode.IDLE_STANDBY,
+                    shardAssignment = null,
+                    transferProgress = 0f,
+                    shardVerifiedSha256 = false,
+                    connectionState = NodeConnectionState.AUTHENTICATED
+                )
+            } else {
+                node
+            }
+        }
 
         _state.update { state ->
             state.copy(
                 shardPlan = plan,
                 settings = state.settings.copy(maxContextTokens = plan.recommendedContextTokens),
-                nodes = state.nodes.map { node ->
-                    val a = verifiedAssignments.find { it.nodeId == node.nodeId }
-                    if (a != null) {
-                        node.copy(
-                            shardAssignment = a,
-                            connectionState = NodeConnectionState.RECEIVING_SHARD,
-                            transferProgress = 0f,
-                            shardVerifiedSha256 = false
-                        )
-                    } else node
-                }
+                nodes = deviceRegistry.getNodes()
             )
         }
 
@@ -1081,7 +1392,7 @@ class PrimaryClusterCoordinator(
 
             try {
                 val activeOrderedNodes = _state.value.nodes
-                    .filter { it.shardAssignment != null && it.connectionState != NodeConnectionState.DISCONNECTED }
+                    .filter { it.isActiveParticipant && it.shardAssignment != null }
                     .sortedBy { it.shardAssignment?.startLayer ?: Int.MAX_VALUE }
                 val orderedWorkers = activeOrderedNodes
                     .filter { it.role == DeviceRole.WORKER }
@@ -1124,6 +1435,8 @@ class PrimaryClusterCoordinator(
                             val liveReadyWorkers = _state.value.nodes
                                 .filter {
                                     it.role == DeviceRole.WORKER &&
+                                        it.isActiveParticipant &&
+                                        it.shardAssignment != null &&
                                         (it.connectionState == NodeConnectionState.READY || it.connectionState == NodeConnectionState.PROCESSING)
                                 }
                                 .sortedBy { it.shardAssignment?.startLayer ?: Int.MAX_VALUE }
@@ -1260,6 +1573,7 @@ class PrimaryClusterCoordinator(
                     }
                     interruptedPrompt = null
                     persistCoordinatorProgress()
+                    reconcileDeferredTopologyIfNeeded()
                     return@launch
                 }
 
@@ -1409,6 +1723,7 @@ class PrimaryClusterCoordinator(
                     )
                 }
                 interruptedPrompt = null
+                reconcileDeferredTopologyIfNeeded()
             } catch (e: Exception) {
                 interruptedPrompt = cleanPrompt
                 updateChatMessage(assistantMsgId) {
@@ -1525,12 +1840,14 @@ class PrimaryClusterCoordinator(
                 // 3. Evaluate thermal throttling & low battery across cluster (FR-13)
                 evaluateThermalAndBatteryHealth()
 
-                // 4. Self-heal any AUTHENTICATED worker waiting for shard provisioning once READY
-                if (_state.value.stage == ClusterStage.READY) {
+                // 4. Self-heal any ACTIVE AUTHENTICATED worker waiting for shard provisioning once READY (and not mid-generation)
+                if (_state.value.stage == ClusterStage.READY && !_state.value.isGenerating) {
                     val id = tlsIdentity
                     if (id != null) {
                         val waitingWorkers = _state.value.nodes.filter {
-                            it.role == DeviceRole.WORKER && it.connectionState == NodeConnectionState.AUTHENTICATED
+                            it.role == DeviceRole.WORKER &&
+                                it.participationMode == NodeParticipationMode.ACTIVE &&
+                                it.connectionState == NodeConnectionState.AUTHENTICATED
                         }
                         for (wNode in waitingWorkers) {
                             val link = workerLinks[wNode.nodeId] ?: continue
@@ -1605,8 +1922,10 @@ class PrimaryClusterCoordinator(
         thermalCooldownMs = requiredCooldown
 
         _state.update { s ->
-            // Preserve disconnect/recovery alerts alongside fresh thermal/battery alerts
-            val persistentFaultAlerts = s.alerts.filter { it.id.startsWith("disconnect-") }
+            // Preserve disconnect/recovery and latency-guard alerts alongside fresh thermal/battery alerts
+            val persistentFaultAlerts = s.alerts.filter {
+                it.id.startsWith("disconnect-") || it.id == "latency-guard"
+            }
             s.copy(
                 alerts = persistentFaultAlerts + newAlerts,
                 health = s.health.copy(thermalCooldownMs = requiredCooldown)
@@ -1623,37 +1942,58 @@ class PrimaryClusterCoordinator(
         }
         link.closeAll()
 
-        // Only pause inference if running synthetic ring-only mode; real llama.cpp finishes cleanly while worker auto-reconnects
-        if (_state.value.isGenerating && _state.value.selectedModel?.isDemoSynthetic == true) {
+        val priorNode = deviceRegistry.getNode(nodeId)
+        val wasIdleStandby = priorNode?.participationMode == NodeParticipationMode.IDLE_STANDBY
+
+        // Only pause inference if an ACTIVE worker dropped during synthetic ring-only mode;
+        // real llama.cpp finishes cleanly without corrupting generated text while worker auto-reconnects
+        if (!wasIdleStandby && _state.value.isGenerating && _state.value.selectedModel?.isDemoSynthetic == true) {
             inferenceJob?.cancel()
         }
 
         val affectedName = link.deviceName
-        updateNodeState(nodeId) {
-            it.copy(
-                connectionState = NodeConnectionState.DISCONNECTED,
-                missedHeartbeats = 6
-            )
+        deviceRegistry.markDisconnected(nodeId, missedHeartbeats = 6)
+
+        if (wasIdleStandby) {
+            _state.update { s ->
+                s.copy(
+                    nodes = deviceRegistry.getNodes(),
+                    statusBanner = "$affectedName (Idle Standby) disconnected — active inference ring unaffected"
+                )
+            }
+            return
         }
 
-        val surviving = _state.value.nodes.count { it.connectionState != NodeConnectionState.DISCONNECTED }
+        val standbyCandidates = deviceRegistry.getIdleStandbyNodes()
+        val survivingOnline = deviceRegistry.getOnlineNodes().size
+        val actionText = if (standbyCandidates.isNotEmpty()) {
+            "Promote Standby & Redistribute ($survivingOnline Nodes)"
+        } else {
+            "Redistribute ($survivingOnline Nodes)"
+        }
         val alert = ClusterAlert(
             id = "disconnect-$nodeId",
             severity = AlertSeverity.WARNING,
-            title = "$affectedName Reconnecting…",
-            message = "$reason. Auto-reconnect active in background, or tap Redistribute ($surviving Nodes).",
+            title = "$affectedName Disconnected",
+            message = "$reason. Auto-reconnect active in background${if (standbyCandidates.isNotEmpty()) " (${standbyCandidates.size} standby phone ready)" else ""}, or tap to redistribute.",
             affectedNodeId = nodeId,
-            actionLabel = "Redistribute ($surviving Nodes)",
+            actionLabel = actionText,
             actionType = AlertActionType.RECOVER_DISCONNECTED_NODE
         )
 
         _state.update { s ->
+            val latestNodes = deviceRegistry.getNodes()
             s.copy(
+                nodes = latestNodes,
                 isGenerating = if (s.selectedModel?.isDemoSynthetic == true) false else s.isGenerating,
                 activePipelineHopIndex = -1,
                 alerts = s.alerts.filterNot { it.id == alert.id } + alert,
-                health = s.health.copy(activeNodeCount = surviving),
-                statusBanner = "$affectedName interrupted — waiting for automatic background reconnect…"
+                health = s.health.copy(
+                    activeNodeCount = latestNodes.count { it.isActiveParticipant },
+                    connectedCount = latestNodes.count { it.isOnline },
+                    disconnectedCount = latestNodes.count { !it.isOnline }
+                ),
+                statusBanner = "$affectedName interrupted — waiting for auto-reconnect or failover…"
             )
         }
     }
@@ -1665,9 +2005,16 @@ class PrimaryClusterCoordinator(
         scope.launch {
             when (alert.actionType) {
                 AlertActionType.RECOVER_DISCONNECTED_NODE -> {
+                    // Promote best available IDLE_STANDBY node if one is standing by
+                    val standby = deviceRegistry.getIdleStandbyNodes()
+                        .maxByOrNull { it.capability.capabilityScore }
+                    if (standby != null) {
+                        deviceRegistry.setParticipationMode(standby.nodeId, NodeParticipationMode.ACTIVE)
+                    }
+                    deviceRegistry.removeDisconnectedNodes()
                     _state.update { s ->
                         s.copy(
-                            nodes = s.nodes.filterNot { it.connectionState == NodeConnectionState.DISCONNECTED },
+                            nodes = deviceRegistry.getNodes(),
                             alerts = s.alerts.filterNot { it.id == alert.id }
                         )
                     }
@@ -1686,9 +2033,14 @@ class PrimaryClusterCoordinator(
                         link?.sendControl(ControlMessage.ClusterNotice("SHUTDOWN", "Gracefully offloaded due to low battery"))
                     }
                     link?.closeAll()
+                    deviceRegistry.removeNode(targetId)
+                    // Promote standby if available
+                    deviceRegistry.getIdleStandbyNodes()
+                        .maxByOrNull { it.capability.capabilityScore }
+                        ?.let { deviceRegistry.setParticipationMode(it.nodeId, NodeParticipationMode.ACTIVE) }
                     _state.update { s ->
                         s.copy(
-                            nodes = s.nodes.filterNot { it.nodeId == targetId },
+                            nodes = deviceRegistry.getNodes(),
                             alerts = s.alerts.filterNot { it.affectedNodeId == targetId }
                         )
                     }
@@ -1710,6 +2062,21 @@ class PrimaryClusterCoordinator(
                     distributeAndInitializeCluster(isFailover = true)
                 }
 
+                AlertActionType.ACTIVATE_IDLE_NODE -> {
+                    val targetId = alert.affectedNodeId ?: return@launch
+                    _state.update { s -> s.copy(alerts = s.alerts.filterNot { it.id == alert.id }) }
+                    setWorkerParticipationMode(
+                        nodeId = targetId,
+                        mode = NodeParticipationMode.ACTIVE,
+                        disableAutoSelect = true
+                    )
+                }
+
+                AlertActionType.APPLY_RECOMMENDED_CLUSTER -> {
+                    _state.update { s -> s.copy(alerts = s.alerts.filterNot { it.id == alert.id }) }
+                    applyRecommendedClusterSelection()
+                }
+
                 else -> Unit
             }
         }
@@ -1724,6 +2091,253 @@ class PrimaryClusterCoordinator(
                 localTestbedWorkers.find { it.nodeId == nodeId }?.disconnect()
             }
             handleWorkerDisconnected(nodeId, null, "Simulated worker dropout")
+        }
+    }
+
+    /**
+     * Explicitly disconnects a Worker smartphone from the cluster and cleans up its TLS 1.3 links.
+     */
+    fun disconnectWorkerNode(nodeId: String) {
+        if (nodeId == primaryNodeId) return
+        scope.launch {
+            synchronized(localTestbedWorkers) {
+                val testWorker = localTestbedWorkers.find { it.nodeId == nodeId }
+                if (testWorker != null) {
+                    testWorker.destroy()
+                    localTestbedWorkers.remove(testWorker)
+                }
+            }
+            val link = workerLinks.remove(nodeId)
+            val wasActive = deviceRegistry.getNode(nodeId)?.isActiveParticipant == true
+            runCatching {
+                link?.sendControl(ControlMessage.ClusterNotice("DISCONNECT_BY_PRIMARY", "Disconnected by Primary cluster manager"))
+            }
+            link?.closeAll()
+            deviceRegistry.markDisconnected(nodeId, missedHeartbeats = 0)
+            refreshPreviewPlanAndRecommendation()
+
+            if (wasActive && _state.value.stage == ClusterStage.READY && !_state.value.isGenerating) {
+                savedTopologyAssignments = emptyList()
+                distributeAndInitializeCluster(isFailover = true)
+            } else if (wasActive && _state.value.isGenerating) {
+                _state.update { it.copy(pendingReconfigurationNeeded = true) }
+            }
+        }
+    }
+
+    /**
+     * Initiates active peer scanning across 5 GHz Wi-Fi Direct and local NSD (`_edgemesh._tcp.`).
+     */
+    fun scanForDevices() {
+        wifiManager.startPeerDiscovery(timeoutMs = 15_000L)
+        _userNotices.tryEmit("Scanning 5 GHz Wi-Fi Direct & local EdgeMesh peers…")
+    }
+
+    /**
+     * Connects to a discovered Wi-Fi Direct smartphone or prompts pairing for LAN NSD nodes.
+     */
+    fun connectDiscoveredPeer(peerIdOrAddress: String) {
+        val peer = deviceRegistry.getDiscoveredPeers().firstOrNull {
+            it.deviceId == peerIdOrAddress || it.address == peerIdOrAddress
+        }
+        val targetAddr = peer?.address ?: peerIdOrAddress
+        if (targetAddr.contains(":")) {
+            wifiManager.connectToWifiDirectPeer(targetAddr)
+            _userNotices.tryEmit("Sent Wi-Fi Direct connection invite to ${peer?.deviceName ?: targetAddr}")
+        } else {
+            val pin = _state.value.pairingPayload?.pin.orEmpty()
+            val host = _state.value.pairingPayload?.primaryHost.orEmpty()
+            _userNotices.tryEmit("${peer?.deviceName ?: targetAddr} is reachable on LAN — scan QR or enter IP $host & PIN $pin on that phone")
+        }
+    }
+
+    /**
+     * Toggles a connected Worker between ACTIVE inference ring participation and IDLE_STANDBY.
+     */
+    fun setWorkerParticipationMode(
+        nodeId: String,
+        mode: NodeParticipationMode,
+        disableAutoSelect: Boolean = true
+    ) {
+        if (nodeId == primaryNodeId) return
+        scope.launch {
+            val cur = _state.value
+            if (mode == NodeParticipationMode.ACTIVE) {
+                val activeCount = deviceRegistry.getActiveParticipantNodes().count { it.nodeId != nodeId }
+                if (activeCount >= cur.clusterConfig.maxDevices) {
+                    _userNotices.tryEmit("Maximum active device count (${cur.clusterConfig.maxDevices}) reached — increase Max Devices first")
+                    return@launch
+                }
+            }
+            if (disableAutoSelect && cur.clusterConfig.autoSelectOptimalDevices) {
+                _state.update { it.copy(clusterConfig = it.clusterConfig.copy(autoSelectOptimalDevices = false)) }
+            }
+            deviceRegistry.setParticipationMode(nodeId, mode)
+            if (mode == NodeParticipationMode.IDLE_STANDBY) {
+                runCatching {
+                    workerLinks[nodeId]?.sendControl(
+                        ControlMessage.ClusterNotice("SET_IDLE", "Placed in Idle Standby by Primary cluster manager")
+                    )
+                }
+            }
+
+            savedTopologyAssignments = emptyList()
+            refreshPreviewPlanAndRecommendation()
+
+            if (_state.value.stage == ClusterStage.READY) {
+                if (_state.value.isGenerating) {
+                    _state.update {
+                        it.copy(
+                            pendingReconfigurationNeeded = true,
+                            statusBanner = "Participation updated — shards will rebalance after current response finishes"
+                        )
+                    }
+                } else {
+                    distributeAndInitializeCluster(isFailover = false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Updates configurable cluster limits (`maxDevices`, `configurableUpperBound`, `autoSelectOptimalDevices`)
+     * and safely re-evaluates optimal active device selection between inference turns.
+     */
+    fun updateClusterConfig(transform: (ClusterConfig) -> ClusterConfig) {
+        scope.launch {
+            val updatedCfg = transform(_state.value.clusterConfig).let { cfg ->
+                val safeUpper = maxOf(cfg.configurableUpperBound, cfg.maxDevices, ClusterConfig.DEFAULT_MAX_DEVICES)
+                val safeMin = cfg.minDevices.coerceIn(1, safeUpper)
+                val safeMax = cfg.maxDevices.coerceIn(safeMin, safeUpper)
+                cfg.copy(
+                    minDevices = safeMin,
+                    maxDevices = safeMax,
+                    configurableUpperBound = safeUpper
+                )
+            }
+            _state.update {
+                it.copy(
+                    clusterConfig = updatedCfg,
+                    health = it.health.copy(maxConfiguredDevices = updatedCfg.maxDevices)
+                )
+            }
+
+            // Enforce new maxDevices / autoSelectOptimalDevices on currently connected workers
+            val online = deviceRegistry.getOnlineNodes()
+            val rec = ClusterBenchmarkAdvisor.evaluateCluster(
+                onlineNodes = online,
+                model = _state.value.selectedModel,
+                config = updatedCfg,
+                precision = _state.value.settings.activationPrecision,
+                requestedContextTokens = _state.value.settings.maxContextTokens,
+                thermalCooldownMs = thermalCooldownMs
+            )
+
+            var changedTopology = false
+            if (updatedCfg.autoSelectOptimalDevices) {
+                val optSet = rec.optimalNodeIds.toSet()
+                for (n in online) {
+                    if (n.role == DeviceRole.WORKER) {
+                        val desired = if (n.nodeId in optSet) NodeParticipationMode.ACTIVE else NodeParticipationMode.IDLE_STANDBY
+                        if (n.participationMode != desired) {
+                            deviceRegistry.setParticipationMode(n.nodeId, desired)
+                            changedTopology = true
+                            if (desired == NodeParticipationMode.IDLE_STANDBY) {
+                                runCatching {
+                                    workerLinks[n.nodeId]?.sendControl(
+                                        ControlMessage.ClusterNotice("SET_IDLE", "Standing by (recommended cluster size: ${rec.recommendedClusterSize})")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Even in manual mode, cap active participants at updatedCfg.maxDevices
+                val activeWorkers = online.filter { it.role == DeviceRole.WORKER && it.isActiveParticipant }
+                val allowedWorkers = (updatedCfg.maxDevices - 1).coerceAtLeast(0)
+                if (activeWorkers.size > allowedWorkers) {
+                    for (overflow in activeWorkers.drop(allowedWorkers)) {
+                        deviceRegistry.setParticipationMode(overflow.nodeId, NodeParticipationMode.IDLE_STANDBY)
+                        changedTopology = true
+                        runCatching {
+                            workerLinks[overflow.nodeId]?.sendControl(
+                                ControlMessage.ClusterNotice("SET_IDLE", "Kept Idle (max active devices set to ${updatedCfg.maxDevices})")
+                            )
+                        }
+                    }
+                }
+            }
+
+            refreshPreviewPlanAndRecommendation()
+            persistCoordinatorProgress()
+
+            if (changedTopology && _state.value.stage == ClusterStage.READY) {
+                savedTopologyAssignments = emptyList()
+                if (_state.value.isGenerating) {
+                    _state.update { it.copy(pendingReconfigurationNeeded = true) }
+                } else {
+                    distributeAndInitializeCluster(isFailover = false)
+                }
+            }
+        }
+    }
+
+    fun applyRecommendedClusterSelection() {
+        updateClusterConfig { it.copy(autoSelectOptimalDevices = true) }
+    }
+
+    private suspend fun reconcileDeferredTopologyIfNeeded() {
+        if (!_state.value.pendingReconfigurationNeeded) return
+        if (_state.value.isGenerating) return
+        _state.update { it.copy(pendingReconfigurationNeeded = false) }
+        if (_state.value.stage == ClusterStage.READY) {
+            savedTopologyAssignments = emptyList()
+            distributeAndInitializeCluster(isFailover = false)
+        }
+    }
+
+    private fun refreshPreviewPlanAndRecommendation() {
+        _state.update { s ->
+            val latestNodes = deviceRegistry.getNodes()
+            val online = latestNodes.filter { it.isOnline }
+            val active = latestNodes.filter { it.isActiveParticipant }
+            val rec = ClusterBenchmarkAdvisor.evaluateCluster(
+                onlineNodes = online,
+                model = s.selectedModel,
+                config = s.clusterConfig,
+                precision = s.settings.activationPrecision,
+                requestedContextTokens = s.settings.maxContextTokens,
+                thermalCooldownMs = thermalCooldownMs
+            )
+            val measuredMap = active.filter { it.measuredLayerExecMs > 0.05 }.associate { it.nodeId to it.measuredLayerExecMs }
+            val previewPlan = if (s.stage == ClusterStage.READY || s.stage == ClusterStage.INFERRING) {
+                s.shardPlan
+            } else {
+                s.selectedModel?.takeIf { active.isNotEmpty() }?.let { m ->
+                    ShardPlanner.computePlan(
+                        nodes = active.map { it.capability },
+                        model = m,
+                        requestedContextTokens = s.settings.maxContextTokens,
+                        maxDevices = s.clusterConfig.maxDevices,
+                        measuredLayerExecMsByNode = measuredMap
+                    )
+                }
+            }
+            s.copy(
+                nodes = latestNodes,
+                shardPlan = previewPlan,
+                sizingRecommendation = rec,
+                health = s.health.copy(
+                    activeNodeCount = active.size,
+                    connectedCount = online.size,
+                    idleNodeCount = latestNodes.count { it.isIdleStandby },
+                    disconnectedCount = latestNodes.count { !it.isOnline },
+                    recommendedClusterSize = rec.recommendedClusterSize,
+                    maxConfiguredDevices = s.clusterConfig.maxDevices,
+                    peakNodeEstimatedRamBytes = previewPlan?.peakEstimatedRamBytes ?: s.health.peakNodeEstimatedRamBytes
+                )
+            )
         }
     }
 
@@ -1742,7 +2356,8 @@ class PrimaryClusterCoordinator(
             isReady = ready,
             modelPath = cur.selectedModel?.filePath.orEmpty(),
             pinnedPeers = id.exportPinnedPeers(),
-            verifiedAssignments = savedTopologyAssignments.ifEmpty { cur.shardPlan?.assignments }
+            verifiedAssignments = savedTopologyAssignments.ifEmpty { cur.shardPlan?.assignments },
+            clusterConfig = cur.clusterConfig
         )
     }
 
@@ -1817,11 +2432,24 @@ class PrimaryClusterCoordinator(
 
     fun selectModel(model: GgufModelMetadata) {
         _state.update { s ->
-            val plan = if (s.nodes.isNotEmpty()) {
+            val online = s.nodes.filter { it.isOnline }
+            val rec = ClusterBenchmarkAdvisor.evaluateCluster(
+                onlineNodes = online,
+                model = model,
+                config = s.clusterConfig,
+                precision = s.settings.activationPrecision,
+                requestedContextTokens = s.settings.maxContextTokens,
+                thermalCooldownMs = thermalCooldownMs
+            )
+            val active = s.nodes.filter { it.isActiveParticipant }.ifEmpty { online.take(1) }
+            val measuredMap = active.filter { it.measuredLayerExecMs > 0.05 }.associate { it.nodeId to it.measuredLayerExecMs }
+            val plan = if (active.isNotEmpty()) {
                 ShardPlanner.computePlan(
-                    nodes = s.nodes.map { it.capability },
+                    nodes = active.map { it.capability },
                     model = model,
-                    requestedContextTokens = s.settings.maxContextTokens
+                    requestedContextTokens = s.settings.maxContextTokens,
+                    maxDevices = s.clusterConfig.maxDevices,
+                    measuredLayerExecMsByNode = measuredMap
                 )
             } else null
             // Automatically drop any staged attachment incompatible with the newly selected model
@@ -1834,6 +2462,8 @@ class PrimaryClusterCoordinator(
                     s.availableModels + model
                 },
                 shardPlan = plan,
+                sizingRecommendation = rec,
+                health = s.health.copy(recommendedClusterSize = rec.recommendedClusterSize),
                 pendingAttachments = compatiblePending
             )
         }
@@ -1986,18 +2616,26 @@ class PrimaryClusterCoordinator(
     }
 
     private fun updateWorkerTelemetry(nodeId: String, snap: NodeTelemetrySnapshot) {
-        updateNodeState(nodeId) {
-            it.copy(
-                telemetry = snap,
-                lastHeartbeatMs = snap.timestampMs,
-                missedHeartbeats = 0
-            )
+        val updated = deviceRegistry.updateTelemetry(nodeId, snap)
+        if (updated == null) {
+            _state.update { s ->
+                s.copy(
+                    nodes = s.nodes.map {
+                        if (it.nodeId == nodeId) {
+                            it.copy(telemetry = snap, lastHeartbeatMs = snap.timestampMs, missedHeartbeats = 0)
+                        } else it
+                    }
+                )
+            }
         }
     }
 
     private fun updateNodeState(nodeId: String, transform: (ClusterNodeState) -> ClusterNodeState) {
-        _state.update { s ->
-            s.copy(nodes = s.nodes.map { if (it.nodeId == nodeId) transform(it) else it })
+        val updated = deviceRegistry.updateNode(nodeId, transform)
+        if (updated == null) {
+            _state.update { s ->
+                s.copy(nodes = s.nodes.map { if (it.nodeId == nodeId) transform(it) else it })
+            }
         }
     }
 
@@ -2041,6 +2679,7 @@ class PrimaryClusterCoordinator(
         NativeInferenceBridge.unloadRealLlamaModel()
 
         conversationTokens.clear()
+        deviceRegistry.clear()
         _state.value = CoordinatorUiState()
     }
 

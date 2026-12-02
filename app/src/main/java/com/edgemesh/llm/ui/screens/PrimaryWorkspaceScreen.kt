@@ -103,9 +103,15 @@ import com.edgemesh.llm.model.DeviceRole
 import com.edgemesh.llm.model.GgufModelMetadata
 import com.edgemesh.llm.model.InferenceSettings
 import com.edgemesh.llm.model.NodeConnectionState
+import com.edgemesh.llm.model.NodeParticipationMode
 import com.edgemesh.llm.model.ThermalLevel
 import com.edgemesh.llm.ui.components.AlertActionBanner
 import com.edgemesh.llm.ui.components.AttachmentPickerSheet
+import com.edgemesh.llm.ui.components.ClusterDynamicSummaryCard
+import com.edgemesh.llm.ui.components.ClusterScalingControlsCard
+import com.edgemesh.llm.ui.components.DeviceDetailsDialog
+import com.edgemesh.llm.ui.components.DiscoveredPeerItemCard
+import com.edgemesh.llm.ui.components.DynamicClusterNodeCard
 import com.edgemesh.llm.ui.components.LayerSplitBar
 import com.edgemesh.llm.ui.components.MarkdownMessageContent
 import com.edgemesh.llm.ui.components.MessageAttachmentCards
@@ -139,7 +145,17 @@ fun PrimaryWorkspaceScreen(
     onRemoveAttachment: (String) -> Unit = {},
     onImportGguf: () -> Unit = {},
     onMinimizeToBackground: () -> Unit = {},
-    onShutdownCluster: () -> Unit = {}
+    onShutdownCluster: () -> Unit = {},
+    isDiscoveringPeers: Boolean = false,
+    onScanDevices: () -> Unit = {},
+    onConnectDiscoveredPeer: (String) -> Unit = {},
+    onDisconnectDevice: (String) -> Unit = {},
+    onToggleParticipation: (String, NodeParticipationMode) -> Unit = { _, _ -> },
+    onSetMaxDevices: (Int) -> Unit = {},
+    onExpandDeviceCeiling: () -> Unit = {},
+    onSetAutoSelect: (Boolean) -> Unit = {},
+    onApplyRecommended: () -> Unit = {},
+    onSpawnDemoPhone: () -> Unit = {}
 ) {
     val tokens = EdgeMeshThemeTokens.colors
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -260,8 +276,18 @@ fun PrimaryWorkspaceScreen(
                 )
                 1 -> ClusterDashboardTab(
                     state = state,
+                    isDiscoveringPeers = isDiscoveringPeers,
                     onHandleAlertAction = onHandleAlertAction,
                     onSimulateDisconnect = onSimulateDisconnect,
+                    onDisconnectDevice = onDisconnectDevice,
+                    onToggleParticipation = onToggleParticipation,
+                    onScanDevices = onScanDevices,
+                    onConnectDiscoveredPeer = onConnectDiscoveredPeer,
+                    onSetMaxDevices = onSetMaxDevices,
+                    onExpandDeviceCeiling = onExpandDeviceCeiling,
+                    onSetAutoSelect = onSetAutoSelect,
+                    onApplyRecommended = onApplyRecommended,
+                    onSpawnDemoPhone = onSpawnDemoPhone,
                     onOpenClusterSetup = onOpenClusterSetup,
                     onOpenModelSwitcher = { showModelSwitcher = true },
                     onShutdownCluster = onShutdownCluster
@@ -732,13 +758,24 @@ private fun ChatMessageBubble(message: ChatMessage) {
 @Composable
 private fun ClusterDashboardTab(
     state: PrimaryClusterCoordinator.CoordinatorUiState,
+    isDiscoveringPeers: Boolean = false,
     onHandleAlertAction: (ClusterAlert) -> Unit,
     onSimulateDisconnect: (String) -> Unit,
+    onDisconnectDevice: (String) -> Unit = {},
+    onToggleParticipation: (String, NodeParticipationMode) -> Unit = { _, _ -> },
+    onScanDevices: () -> Unit = {},
+    onConnectDiscoveredPeer: (String) -> Unit = {},
+    onSetMaxDevices: (Int) -> Unit = {},
+    onExpandDeviceCeiling: () -> Unit = {},
+    onSetAutoSelect: (Boolean) -> Unit = {},
+    onApplyRecommended: () -> Unit = {},
+    onSpawnDemoPhone: () -> Unit = {},
     onOpenClusterSetup: () -> Unit,
     onOpenModelSwitcher: () -> Unit = {},
     onShutdownCluster: () -> Unit = {}
 ) {
     val tokens = EdgeMeshThemeTokens.colors
+    var inspectedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -751,10 +788,28 @@ private fun ClusterDashboardTab(
             AlertActionBanner(alert = alert, onActionClick = onHandleAlertAction)
         }
 
+        ClusterDynamicSummaryCard(
+            health = state.health,
+            config = state.clusterConfig,
+            recommendation = state.sizingRecommendation,
+            onApplyRecommended = onApplyRecommended
+        )
+
         StarRingTopologyCanvas(
             nodes = state.nodes,
             activeHopIndex = state.activePipelineHopIndex,
             isGenerating = state.isGenerating
+        )
+
+        ClusterScalingControlsCard(
+            config = state.clusterConfig,
+            isDiscovering = isDiscoveringPeers,
+            isLoopbackTestbed = state.isLoopbackTestbed,
+            onScanDevices = onScanDevices,
+            onAutoSelectChanged = onSetAutoSelect,
+            onMaxDevicesChanged = onSetMaxDevices,
+            onExpandCeiling = onExpandDeviceCeiling,
+            onSpawnDemoPhone = onSpawnDemoPhone
         )
 
         state.shardPlan?.let { plan ->
@@ -771,16 +826,46 @@ private fun ClusterDashboardTab(
             }
         }
 
+        if (state.discoveredPeers.isNotEmpty()) {
+            Text(
+                text = "DISCOVERED COMPATIBLE DEVICES (${state.discoveredPeers.size})",
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.pipelineCyan
+            )
+            state.discoveredPeers.forEach { peer ->
+                DiscoveredPeerItemCard(
+                    peer = peer,
+                    onConnectClick = { onConnectDiscoveredPeer(peer.deviceId) }
+                )
+            }
+        }
+
         Text(
-            text = "CONNECTED SMARTPHONES HEALTH",
+            text = "CLUSTER SMARTPHONES (${state.health.connectedCount} ONLINE • ${state.health.activeNodeCount} ACTIVE / ${state.clusterConfig.maxDevices} MAX)",
             style = MaterialTheme.typography.labelSmall,
             color = tokens.textMuted
         )
 
         state.nodes.forEach { node ->
-            NodeHealthDetailCard(
+            DynamicClusterNodeCard(
                 node = node,
-                onDisconnectWorker = { onSimulateDisconnect(node.nodeId) }
+                showRamBar = true,
+                onViewDetails = { inspectedNodeId = node.nodeId },
+                onToggleParticipation = {
+                    val nextMode = if (node.isIdleStandby) {
+                        NodeParticipationMode.ACTIVE
+                    } else {
+                        NodeParticipationMode.IDLE_STANDBY
+                    }
+                    onToggleParticipation(node.nodeId, nextMode)
+                },
+                onDisconnect = {
+                    if (state.isLoopbackTestbed) {
+                        onSimulateDisconnect(node.nodeId)
+                    } else {
+                        onDisconnectDevice(node.nodeId)
+                    }
+                }
             )
         }
 
@@ -821,128 +906,13 @@ private fun ClusterDashboardTab(
 
         Spacer(Modifier.height(12.dp))
     }
-}
 
-@Composable
-private fun NodeHealthDetailCard(
-    node: ClusterNodeState,
-    onDisconnectWorker: () -> Unit
-) {
-    val tokens = EdgeMeshThemeTokens.colors
-    val tel = node.telemetry
-    val estimatedRam = node.shardAssignment?.estimatedRamBytes ?: 0L
-    val ramProgress = (estimatedRam.toFloat() / ShardPlanner.TARGET_THREE_NODE_RAM_CEILING_BYTES).coerceIn(0f, 1.2f)
-    val disconnected = node.connectionState == NodeConnectionState.DISCONNECTED
-
-    val thermalColor = when (tel?.thermalStatus ?: node.capability.thermalStatus) {
-        ThermalLevel.NOMINAL, ThermalLevel.LIGHT -> tokens.meshGreen
-        ThermalLevel.MODERATE -> tokens.thermalAmber
-        ThermalLevel.SEVERE, ThermalLevel.CRITICAL -> tokens.faultRed
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-        border = BorderStroke(1.dp, if (disconnected) tokens.faultRed else tokens.borderSubtle),
-        shape = RoundedCornerShape(16.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.Smartphone,
-                        contentDescription = null,
-                        tint = if (disconnected) tokens.faultRed else if (node.role == DeviceRole.PRIMARY) tokens.meshGreen else tokens.pipelineCyan
-                    )
-                    Column {
-                        Text(node.deviceName, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
-                        Text(
-                            text = "${node.shardAssignment?.layerLabel ?: "Unassigned"} • ${node.hostAddress} • ${node.certFingerprintShort}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.textMuted
-                        )
-                    }
-                }
-                Surface(
-                    color = if (disconnected) tokens.faultRedDim else tokens.meshGreenDim,
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text(
-                        text = if (disconnected) "OFFLINE" else "ONLINE",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (disconnected) tokens.faultRed else tokens.meshGreen,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-            }
-
-            // RAM budget bar vs 2.8 GB target (O1)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Estimated Shard RAM vs 2.8 GB Target", style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
-                    Text(
-                        text = ShardPlanner.formatGb(estimatedRam),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (ramProgress <= 1f) tokens.meshGreen else tokens.thermalAmber
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { ramProgress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = if (ramProgress <= 1f) tokens.meshGreen else tokens.thermalAmber,
-                    trackColor = tokens.surfaceElevated
-                )
-            }
-
-            // Battery, Temperature, Compute, RTT row (FR-13)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                MetricBadge(
-                    icon = Icons.Rounded.BatteryStd,
-                    label = "${tel?.batteryPercent ?: node.capability.batteryPercent}%",
-                    tint = if ((tel?.batteryPercent ?: 80) < 15) tokens.faultRed else tokens.meshGreen
-                )
-                MetricBadge(
-                    icon = Icons.Rounded.Thermostat,
-                    label = "${"%.1f".format(tel?.batteryTempCelsius ?: node.capability.batteryTempCelsius)}°C",
-                    tint = thermalColor
-                )
-                MetricBadge(
-                    icon = Icons.Rounded.Memory,
-                    label = "KV ${tel?.kvCachedTokens ?: 0}",
-                    tint = tokens.pipelineCyan
-                )
-                MetricBadge(
-                    icon = Icons.Rounded.CheckCircle,
-                    label = if (node.role == DeviceRole.PRIMARY) "Local" else "${"%.1f".format(tel?.rttLatencyMs ?: 0.0)}ms",
-                    tint = tokens.workerViolet
-                )
-            }
-
-            if (node.role == DeviceRole.WORKER && !disconnected) {
-                OutlinedButton(
-                    onClick = onDisconnectWorker,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp),
-                    border = BorderStroke(1.dp, tokens.faultRed.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = tokens.faultRed, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Detach Worker (Test Automatic Failover)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.faultRed
-                    )
-                }
-            }
-        }
+    val inspectedNode = inspectedNodeId?.let { id -> state.nodes.find { it.nodeId == id } }
+    if (inspectedNode != null) {
+        DeviceDetailsDialog(
+            node = inspectedNode,
+            onDismiss = { inspectedNodeId = null }
+        )
     }
 }
 
@@ -980,6 +950,30 @@ private fun TelemetryAndSecurityTab(state: PrimaryClusterCoordinator.Coordinator
                 label = "COOLDOWN",
                 value = "${h.thermalCooldownMs} ms",
                 accent = if (h.thermalCooldownMs > 0) tokens.thermalAmber else tokens.textMuted,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            KpiCard(
+                label = "THROUGHPUT",
+                value = if (h.aggregateThroughputMbps > 0.0) "${"%.0f".format(h.aggregateThroughputMbps)} Mbps" else "Local",
+                accent = tokens.pipelineCyan,
+                modifier = Modifier.weight(1f)
+            )
+            KpiCard(
+                label = "ACTIVE / IDLE",
+                value = "${h.activeNodeCount} / ${h.idleNodeCount}",
+                accent = tokens.meshGreen,
+                modifier = Modifier.weight(1f)
+            )
+            KpiCard(
+                label = "RECOMMENDED",
+                value = "${h.recommendedClusterSize} phones",
+                accent = tokens.workerViolet,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -1092,18 +1086,6 @@ private fun KpiCard(label: String, value: String, accent: Color, modifier: Modif
                 color = accent
             )
         }
-    }
-}
-
-@Composable
-private fun MetricBadge(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    tint: Color
-) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(15.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall, color = tint)
     }
 }
 

@@ -24,6 +24,62 @@ enum class NodeConnectionState {
 }
 
 @Serializable
+enum class NodeParticipationMode {
+    ACTIVE,
+    IDLE_STANDBY,
+    EXCLUDED
+}
+
+@Serializable
+data class ClusterConfig(
+    val minDevices: Int = DEFAULT_MIN_DEVICES,
+    val recommendedTargetDevices: Int = DEFAULT_RECOMMENDED_TARGET,
+    val maxDevices: Int = DEFAULT_MAX_DEVICES,
+    val configurableUpperBound: Int = DEFAULT_CONFIGURABLE_UPPER_BOUND,
+    val autoSelectOptimalDevices: Boolean = true,
+    val warnOnLatencyDegradation: Boolean = true
+) {
+    companion object {
+        const val DEFAULT_MIN_DEVICES = 2
+        const val DEFAULT_RECOMMENDED_TARGET = 5
+        const val DEFAULT_MAX_DEVICES = 15
+        const val DEFAULT_CONFIGURABLE_UPPER_BOUND = 32
+    }
+}
+
+@Serializable
+data class DiscoveredPeerNode(
+    val deviceId: String,
+    val deviceName: String,
+    val address: String,
+    val port: Int = 0,
+    val sourceLabel: String = "Wi-Fi Direct",
+    val isCompatibleNode: Boolean = true,
+    val advertisedRamBytes: Long = 0L,
+    val advertisedGflops: Double = 0.0,
+    val advertisedBackend: String = "llama.cpp ARM64 NEON",
+    val discoveredAtMs: Long = 0L,
+    val lastSeenMs: Long = 0L,
+    val connectionStatus: String = "Discovered"
+)
+
+@Serializable
+data class ClusterSizingRecommendation(
+    val currentActiveCount: Int = 1,
+    val connectedCompatibleCount: Int = 1,
+    val recommendedClusterSize: Int = 1,
+    val minimumRequiredDevicesForRam: Int = 1,
+    val optimalNodeIds: List<String> = emptyList(),
+    val idleNodeIds: List<String> = emptyList(),
+    val predictedTokenLatencyMs: Double = 0.0,
+    val predictedTokensPerSec: Double = 0.0,
+    val singleNodeLatencyMs: Double = 0.0,
+    val addingDeviceIncreasesLatency: Boolean = false,
+    val latencyWarningMessage: String? = null,
+    val rationale: String = ""
+)
+
+@Serializable
 enum class ThermalLevel {
     NOMINAL,
     LIGHT,
@@ -73,7 +129,10 @@ data class DeviceCapability(
     val thermalHeadroom: Float,
     val wifiFrequencyMhz: Int,
     val wifiLinkSpeedMbps: Int,
-    val capabilityScore: Double
+    val capabilityScore: Double,
+    val cpuSummary: String = "",
+    val gpuNpuInfo: String = "",
+    val supportedBackend: String = ""
 ) {
     val isHighSpeedWifiBand: Boolean
         get() = wifiFrequencyMhz >= 4900
@@ -84,6 +143,21 @@ data class DeviceCapability(
             wifiFrequencyMhz >= 4900 -> "5 GHz"
             wifiFrequencyMhz > 0 -> "2.4 GHz (Suboptimal)"
             else -> "Local P2P"
+        }
+
+    val resolvedCpuInfo: String
+        get() = cpuSummary.ifBlank {
+            "$cpuCores-core $abi${if (neonAccelerated) " • ARM NEON" else ""}"
+        }
+
+    val resolvedGpuNpuInfo: String
+        get() = gpuNpuInfo.ifBlank {
+            if (supportsVulkan) "Vulkan Compute GPU + ARM NEON" else "ARM NEON SIMD (CPU)"
+        }
+
+    val resolvedBackend: String
+        get() = supportedBackend.ifBlank {
+            if (supportsVulkan) "llama.cpp (ARM64 NEON + Vulkan)" else "llama.cpp (ARM64 NEON)"
         }
 }
 
@@ -254,8 +328,52 @@ data class ClusterNodeState(
     val lastHeartbeatMs: Long = 0L,
     val missedHeartbeats: Int = 0,
     val tlsCipherSuite: String = "TLS_AES_256_GCM_SHA384",
-    val certFingerprintShort: String = ""
-)
+    val certFingerprintShort: String = "",
+    val participationMode: NodeParticipationMode = NodeParticipationMode.ACTIVE,
+    val networkThroughputMbps: Double = 0.0,
+    val measuredLayerExecMs: Double = 0.0
+) {
+    val isOnline: Boolean
+        get() = connectionState != NodeConnectionState.DISCONNECTED &&
+            connectionState != NodeConnectionState.FAILED
+
+    val isIdleStandby: Boolean
+        get() = isOnline && role == DeviceRole.WORKER && participationMode == NodeParticipationMode.IDLE_STANDBY
+
+    val isActiveParticipant: Boolean
+        get() = isOnline && (role == DeviceRole.PRIMARY || participationMode == NodeParticipationMode.ACTIVE)
+
+    val effectiveNetworkLatencyMs: Double
+        get() = if (role == DeviceRole.PRIMARY) 0.0 else (telemetry?.rttLatencyMs ?: 0.0)
+
+    val effectiveThroughputMbps: Double
+        get() = when {
+            role == DeviceRole.PRIMARY -> 0.0
+            networkThroughputMbps > 0.0 -> networkThroughputMbps
+            capability.wifiLinkSpeedMbps > 0 -> capability.wifiLinkSpeedMbps * 0.55
+            else -> 433.0
+        }
+
+    val workloadSummary: String
+        get() {
+            if (!isOnline) return "Offline (${connectionState.name})"
+            if (isIdleStandby) return "Idle Standby (0 layers)"
+            val tokens = telemetry?.tokensProcessed ?: 0L
+            val fwdMs = telemetry?.lastForwardLatencyMs ?: 0.0
+            val layerLbl = shardAssignment?.layerLabel ?: "Unassigned"
+            return when (connectionState) {
+                NodeConnectionState.PROCESSING -> "Executing $layerLbl (${"%.1f".format(fwdMs)} ms • $tokens tok)"
+                NodeConnectionState.RECEIVING_SHARD -> "Syncing $layerLbl (${(transferProgress * 100).toInt()}%)"
+                NodeConnectionState.VERIFYING_SHARD -> "Verifying SHA-256 ($layerLbl)"
+                NodeConnectionState.READY -> if (tokens > 0L) {
+                    "Active $layerLbl ($tokens tok • ${"%.1f".format(fwdMs)} ms)"
+                } else {
+                    "Active $layerLbl (Ready)"
+                }
+                else -> "${connectionState.name} ($layerLbl)"
+            }
+        }
+}
 
 @Serializable
 data class ChatMessage(
@@ -308,7 +426,9 @@ enum class AlertActionType {
     OFFLOAD_LOW_BATTERY_NODE,
     RECOVER_DISCONNECTED_NODE,
     RESUME_CONVERSATION,
-    REBALANCE_THERMAL
+    REBALANCE_THERMAL,
+    ACTIVATE_IDLE_NODE,
+    APPLY_RECOMMENDED_CLUSTER
 }
 
 @Serializable
@@ -349,6 +469,13 @@ data class ModelDownloadProgress(
 @Serializable
 data class ClusterHealthSummary(
     val activeNodeCount: Int = 0,
+    val discoveredCount: Int = 0,
+    val connectedCount: Int = 0,
+    val idleNodeCount: Int = 0,
+    val disconnectedCount: Int = 0,
+    val recommendedClusterSize: Int = 1,
+    val maxConfiguredDevices: Int = ClusterConfig.DEFAULT_MAX_DEVICES,
+    val aggregateThroughputMbps: Double = 0.0,
     val totalClusterRamBytes: Long = 0L,
     val peakNodeEstimatedRamBytes: Long = 0L,
     val currentTps: Double = 0.0,

@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.edgemesh.llm.EdgeMeshApplication
+import com.edgemesh.llm.cluster.ClusterManager
 import com.edgemesh.llm.cluster.PrimaryClusterCoordinator
 import com.edgemesh.llm.cluster.WorkerNodeEngine
 import com.edgemesh.llm.model.ClusterAlert
@@ -12,6 +13,7 @@ import com.edgemesh.llm.model.ClusterStage
 import com.edgemesh.llm.model.DeviceRole
 import com.edgemesh.llm.model.GgufModelMetadata
 import com.edgemesh.llm.model.InferenceSettings
+import com.edgemesh.llm.model.NodeParticipationMode
 import com.edgemesh.llm.network.WifiDirectClusterManager
 import com.edgemesh.llm.security.PairingPayload
 import com.edgemesh.llm.service.PrimaryClusterService
@@ -33,14 +35,12 @@ sealed class EdgeMeshRoute(val route: String) {
 class EdgeMeshViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as EdgeMeshApplication
-    private val coordinator: PrimaryClusterCoordinator = app.primaryCoordinator
-    private val workerEngine: WorkerNodeEngine = app.workerEngine
-    private val wifiManager: WifiDirectClusterManager = app.wifiClusterManager
+    private val clusterManager: ClusterManager = app.clusterManager
 
-    val primaryState: StateFlow<PrimaryClusterCoordinator.CoordinatorUiState> = coordinator.state
-    val workerState: StateFlow<WorkerNodeEngine.WorkerUiState> = workerEngine.state
-    val networkState: StateFlow<WifiDirectClusterManager.NetworkState> = wifiManager.networkState
-    val discoveredPeers: StateFlow<List<WifiDirectClusterManager.DiscoveredPeer>> = wifiManager.discoveredPeers
+    val primaryState: StateFlow<PrimaryClusterCoordinator.CoordinatorUiState> = clusterManager.primaryState
+    val workerState: StateFlow<WorkerNodeEngine.WorkerUiState> = clusterManager.workerState
+    val networkState: StateFlow<WifiDirectClusterManager.NetworkState> = clusterManager.networkState
+    val discoveredPeers: StateFlow<List<WifiDirectClusterManager.DiscoveredPeer>> = clusterManager.discoveredPeers
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -50,7 +50,7 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
 
     init {
         viewModelScope.launch {
-            coordinator.userNotices.collect { notice ->
+            clusterManager.userNotices.collect { notice ->
                 _toastMessage.value = notice
             }
         }
@@ -61,7 +61,7 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
      * or Worker sessions resume seamlessly without manual reconnection.
      */
     fun resolveInitialRoute(): EdgeMeshRoute {
-        val saved = app.sessionStore.read()
+        val saved = clusterManager.readPersistedSession()
         val liveStage = primaryState.value.stage
         if (liveStage in setOf(ClusterStage.READY, ClusterStage.INFERRING, ClusterStage.RECOVERING_FAILOVER)) {
             return EdgeMeshRoute.PrimaryWorkspace
@@ -83,20 +83,16 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    /**
-     * Called whenever MainActivity opens or returns to foreground to ensure background services
-     * and automatic socket synchronization are active without manual user intervention.
-     */
     fun onAppResumed() {
-        val saved = app.sessionStore.read()
+        val saved = clusterManager.readPersistedSession()
         when (saved.activeRole) {
             DeviceRole.PRIMARY -> {
                 runCatching { PrimaryClusterService.start(app) }
-                coordinator.ensureSessionActiveAndHealthy()
+                clusterManager.ensurePrimarySessionHealthy()
             }
             DeviceRole.WORKER -> {
                 runCatching { WorkerForegroundService.start(app) }
-                workerEngine.nudgeReconnectIfNeeded()
+                clusterManager.nudgeWorkerReconnect()
             }
             DeviceRole.UNASSIGNED -> Unit
         }
@@ -105,28 +101,63 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
     fun startAsPrimary(loopbackTestbed: Boolean = false) {
         viewModelScope.launch {
             runCatching { PrimaryClusterService.start(app) }
-            coordinator.startPrimaryCluster(preferLoopbackTestbed = loopbackTestbed)
+            clusterManager.startPrimaryCluster(loopbackTestbed = loopbackTestbed)
             _navEvents.send(EdgeMeshRoute.ClusterSetup)
         }
     }
 
     fun startAsWorker() {
         viewModelScope.launch {
-            wifiManager.initialize(preferLoopback = false)
-            wifiManager.startPeerDiscovery()
+            clusterManager.startWorkerDiscoveryAndAdvertisement()
             _navEvents.send(EdgeMeshRoute.WorkerMode)
         }
     }
 
     fun refreshPeerDiscovery() {
-        wifiManager.startPeerDiscovery()
+        clusterManager.refreshWorkerPeerDiscovery()
+    }
+
+    fun scanForClusterDevices() {
+        clusterManager.scanForDevices()
+    }
+
+    fun connectDiscoveredDevice(peerIdOrAddress: String) {
+        clusterManager.connectDiscoveredDeviceFromPrimary(peerIdOrAddress)
+    }
+
+    fun disconnectClusterDevice(nodeId: String) {
+        clusterManager.disconnectWorkerFromPrimary(nodeId)
+    }
+
+    fun setDeviceParticipationMode(nodeId: String, mode: NodeParticipationMode) {
+        clusterManager.setDeviceParticipationMode(nodeId, mode)
+    }
+
+    fun setMaxClusterDevices(maxDevices: Int) {
+        clusterManager.setMaxClusterDevices(maxDevices)
+    }
+
+    fun expandConfigurableDeviceCeiling() {
+        clusterManager.expandConfigurableDeviceCeiling(step = 10)
+    }
+
+    fun setAutoSelectOptimalDevices(enabled: Boolean) {
+        clusterManager.setAutoSelectOptimalDevices(enabled)
+    }
+
+    fun applyRecommendedClusterSize() {
+        clusterManager.applyRecommendedClusterSize()
+    }
+
+    fun spawnAdditionalTestbedPhone() {
+        clusterManager.spawnAdditionalTestbedPhone()
     }
 
     fun connectWorkerViaUri(uriText: String) {
         val parsed = PairingPayload.parseUri(uriText)
         parsed.onSuccess { payload ->
             runCatching { WorkerForegroundService.start(app) }
-            workerEngine.connectToPrimary(payload)
+            clusterManager.connectWorkerToPrimary(payload)
         }.onFailure { err ->
             _toastMessage.value = err.message ?: "Invalid pairing QR/URI"
         }
@@ -147,16 +178,16 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
             certFingerprintSha256 = ""
         )
         runCatching { WorkerForegroundService.start(app) }
-        workerEngine.connectToPrimary(payload)
+        clusterManager.connectWorkerToPrimary(payload)
     }
 
     fun connectWifiDirectPeer(deviceAddress: String) {
-        wifiManager.connectToWifiDirectPeer(deviceAddress)
+        clusterManager.connectWifiDirectPeer(deviceAddress)
     }
 
     fun disconnectWorkerAndReturnHome() {
         viewModelScope.launch {
-            workerEngine.disconnect(clearSavedSession = true)
+            clusterManager.disconnectLocalWorker()
             runCatching { WorkerForegroundService.stop(app) }
             _navEvents.send(EdgeMeshRoute.RoleSelection)
         }
@@ -165,9 +196,9 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
     fun importLocalGguf(uri: Uri) {
         viewModelScope.launch {
             _toastMessage.value = "Parsing GGUF header & tensor table…"
-            val res = coordinator.partitioner.importLocalGguf(uri)
+            val res = clusterManager.importLocalGguf(uri)
             res.onSuccess { meta ->
-                coordinator.selectModel(meta)
+                clusterManager.selectModel(meta)
                 _toastMessage.value = "Loaded ${meta.modelName} (${meta.layerCount} layers, ${meta.quantizationLabel})"
             }.onFailure { err ->
                 _toastMessage.value = "GGUF import failed: ${err.message}"
@@ -176,12 +207,12 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun selectModel(model: GgufModelMetadata) {
-        coordinator.selectModel(model)
+        clusterManager.selectModel(model)
     }
 
     fun switchModelLive(model: GgufModelMetadata) {
         viewModelScope.launch {
-            val ok = coordinator.switchModelLive(model)
+            val ok = clusterManager.switchModelLive(model)
             _toastMessage.value = if (ok) {
                 "Active cluster model switched to ${model.modelName}"
             } else {
@@ -191,28 +222,28 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun downloadCatalogModel(model: GgufModelMetadata, bearerToken: String? = null, autoSwitchWhenDone: Boolean = false) {
-        coordinator.downloadCatalogModel(model, bearerToken = bearerToken, autoSwitchWhenDone = autoSwitchWhenDone)
+        clusterManager.downloadCatalogModel(model, bearerToken = bearerToken, autoSwitchWhenDone = autoSwitchWhenDone)
     }
 
     fun downloadCustomModelUrl(url: String, fileName: String? = null, bearerToken: String? = null) {
-        coordinator.downloadCustomModelUrl(url, customFileName = fileName, bearerToken = bearerToken)
+        clusterManager.downloadCustomModelUrl(url, fileName = fileName, bearerToken = bearerToken)
     }
 
     fun pauseModelDownload(catalogId: String) {
-        coordinator.pauseModelDownload(catalogId)
+        clusterManager.pauseModelDownload(catalogId)
     }
 
     fun cancelModelDownload(catalogId: String, filePath: String) {
-        coordinator.cancelModelDownload(catalogId, filePath)
+        clusterManager.cancelModelDownload(catalogId, filePath)
     }
 
     fun deleteDownloadedModel(model: GgufModelMetadata) {
-        coordinator.deleteDownloadedModel(model)
+        clusterManager.deleteDownloadedModel(model)
     }
 
     fun attachFileInChat(uri: Uri) {
         viewModelScope.launch {
-            val res = coordinator.attachFileUri(uri)
+            val res = clusterManager.attachFileUri(uri)
             res.onSuccess { att ->
                 _toastMessage.value = "Attached ${att.fileName} (${att.summaryLabel})"
             }.onFailure { err ->
@@ -222,12 +253,12 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun removePendingAttachment(attachmentId: String) {
-        coordinator.removePendingAttachment(attachmentId)
+        clusterManager.removePendingAttachment(attachmentId)
     }
 
     fun distributeAndLaunchChat() {
         viewModelScope.launch {
-            val ok = coordinator.distributeAndInitializeCluster(isFailover = false)
+            val ok = clusterManager.distributeAndInitializeCluster(isFailover = false)
             if (ok) {
                 _navEvents.send(EdgeMeshRoute.PrimaryWorkspace)
             } else {
@@ -249,33 +280,32 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun sendPrompt(prompt: String) {
-        coordinator.sendPrompt(prompt)
+        clusterManager.sendPrompt(prompt)
     }
 
     fun stopGeneration() {
-        coordinator.stopGeneration()
+        clusterManager.stopGeneration()
     }
 
     fun clearConversation() {
-        coordinator.clearConversationAndKvCache()
+        clusterManager.clearConversation()
     }
 
     fun updateSettings(transform: (InferenceSettings) -> InferenceSettings) {
-        coordinator.updateSettings(transform)
+        clusterManager.updateInferenceSettings(transform)
     }
 
     fun handleAlertAction(alert: ClusterAlert) {
-        coordinator.handleAlertAction(alert)
+        clusterManager.handleAlertAction(alert)
     }
 
     fun simulateWorkerDisconnect(nodeId: String) {
-        coordinator.simulateOrForceDisconnectWorker(nodeId)
+        clusterManager.simulateWorkerFault(nodeId)
     }
 
     fun shutdownAndReturnHome() {
         viewModelScope.launch {
-            coordinator.shutdownCluster(clearSavedSession = true)
-            workerEngine.disconnect(clearSavedSession = true)
+            clusterManager.shutdownAll(clearSavedSession = true)
             runCatching { PrimaryClusterService.stop(app) }
             runCatching { WorkerForegroundService.stop(app) }
             _navEvents.send(EdgeMeshRoute.RoleSelection)

@@ -3,18 +3,21 @@ package com.edgemesh.llm.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -44,9 +47,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.edgemesh.llm.cluster.ShardPlanner
@@ -60,8 +65,10 @@ import com.edgemesh.llm.model.ShardAssignment
 import com.edgemesh.llm.security.PairingPayload
 import com.edgemesh.llm.security.QrCodeEncoder
 import com.edgemesh.llm.ui.theme.EdgeMeshThemeTokens
+import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -218,7 +225,14 @@ fun LayerSplitBar(
     val tokens = EdgeMeshThemeTokens.colors
     if (assignments.isEmpty()) return
     val total = assignments.sumOf { it.layerCount }.coerceAtLeast(1)
-    val palette = listOf(tokens.meshGreen, tokens.pipelineCyan, tokens.workerViolet)
+    val palette = listOf(
+        tokens.meshGreen,
+        tokens.pipelineCyan,
+        tokens.workerViolet,
+        tokens.thermalAmber,
+        Color(0xFF38BDF8),
+        Color(0xFFA3E635)
+    )
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -230,35 +244,39 @@ fun LayerSplitBar(
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             assignments.forEachIndexed { idx, a ->
-                val weight = (a.layerCount.toFloat() / total).coerceAtLeast(0.08f)
+                val weight = (a.layerCount.toFloat() / total).coerceAtLeast(0.05f)
                 val barColor = palette[idx % palette.size]
                 Box(
                     modifier = Modifier
                         .weight(weight)
                         .fillMaxSize()
-                        .background(barColor.copy(alpha = 0.85f)),
+                        .background(barColor.copy(alpha = 0.88f)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = a.layerLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF0F172A),
-                        maxLines = 1
-                    )
+                    if (assignments.size <= 6 || weight >= 0.11f) {
+                        Text(
+                            text = if (assignments.size <= 5) a.layerLabel else "${a.layerCount}L",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF0F172A),
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             assignments.forEachIndexed { idx, a ->
                 val dotColor = palette[idx % palette.size]
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Box(
                         modifier = Modifier
@@ -267,9 +285,10 @@ fun LayerSplitBar(
                             .background(dotColor)
                     )
                     Text(
-                        text = "${if (a.role == DeviceRole.PRIMARY) "Primary" else "W$idx"}: ${a.layerCount}L (${ShardPlanner.formatGb(a.estimatedRamBytes)})",
+                        text = "${if (a.role == DeviceRole.PRIMARY) "Primary" else "W$idx"} (${a.layerLabel}): ${a.layerCount}L • ${ShardPlanner.formatGb(a.estimatedRamBytes)}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textMuted
+                        color = tokens.textMuted,
+                        maxLines = 1
                     )
                 }
             }
@@ -278,9 +297,9 @@ fun LayerSplitBar(
 }
 
 /**
- * Star-Ring Hybrid Topology Diagram (system_design.md §1):
+ * Dynamic N-Node Star-Ring Hybrid Topology Diagram:
  * Draws Star Control Plane (dashed green TLS 1.3 links) + Pipeline Parallelism Data Ring
- * (solid cyan directional arrows highlighting the active activation hop during inference).
+ * (solid cyan directional arrows highlighting the active activation hop) across `1..15+` phones.
  */
 @Composable
 fun StarRingTopologyCanvas(
@@ -290,7 +309,29 @@ fun StarRingTopologyCanvas(
     modifier: Modifier = Modifier
 ) {
     val tokens = EdgeMeshThemeTokens.colors
-    val activeNodes = nodes.sortedBy { if (it.role == DeviceRole.PRIMARY) 0 else 1 }.take(3)
+    val ringNodes = remember(nodes) {
+        nodes.filter { it.role == DeviceRole.PRIMARY || it.isActiveParticipant || !it.isOnline }
+            .sortedWith(
+                compareBy<ClusterNodeState> { if (it.role == DeviceRole.PRIMARY) 0 else 1 }
+                    .thenBy { it.shardAssignment?.startLayer ?: Int.MAX_VALUE }
+                    .thenBy { it.nodeId }
+            )
+    }
+    val idleCount = remember(nodes) { nodes.count { it.isIdleStandby } }
+    val ringPalette = listOf(
+        tokens.meshGreen,
+        tokens.pipelineCyan,
+        tokens.workerViolet,
+        tokens.thermalAmber,
+        Color(0xFF38BDF8),
+        Color(0xFFA3E635)
+    )
+
+    val canvasHeight = when {
+        ringNodes.size <= 4 -> 192.dp
+        ringNodes.size <= 8 -> 236.dp
+        else -> 268.dp
+    }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -304,149 +345,182 @@ fun StarRingTopologyCanvas(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Star-Ring Hybrid Topology",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = tokens.textPrimary
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Star-Ring Hybrid Topology (${ringNodes.size} Active)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = tokens.textPrimary
+                    )
+                    if (idleCount > 0) {
+                        Text(
+                            text = "+$idleCount connected phone(s) in Idle Standby",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.pipelineCyan
+                        )
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    LegendPill(color = tokens.meshGreen, label = "Control (TLS)")
-                    LegendPill(color = tokens.pipelineCyan, label = "Pipeline Ring")
+                    LegendPill(color = tokens.meshGreen, label = "Control")
+                    LegendPill(color = tokens.pipelineCyan, label = "Ring")
                 }
             }
 
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(176.dp)
+                    .height(canvasHeight)
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    if (activeNodes.isEmpty()) return@Canvas
-                    val w = size.width
-                    val h = size.height
-                    val renderCount = minOf(activeNodes.size, 3)
-                    val positions = when (renderCount) {
-                        1 -> listOf(Offset(w * 0.5f, h * 0.5f))
-                        2 -> listOf(Offset(w * 0.25f, h * 0.5f), Offset(w * 0.75f, h * 0.5f))
-                        else -> listOf(
-                            Offset(w * 0.50f, h * 0.24f), // Primary top
-                            Offset(w * 0.80f, h * 0.76f), // Worker 1 bottom-right
-                            Offset(w * 0.20f, h * 0.76f)  // Worker 2 bottom-left
-                        )
+                val density = LocalDensity.current
+                val widthPx = with(density) { maxWidth.toPx() }
+                val heightPx = with(density) { maxHeight.toPx() }
+                val n = ringNodes.size
+
+                val nodeRadiusPx = when {
+                    n <= 4 -> 24f
+                    n <= 8 -> 18f
+                    else -> 14f
+                }
+
+                val positions = remember(n, widthPx, heightPx) {
+                    when (n) {
+                        0 -> emptyList()
+                        1 -> listOf(Offset(widthPx * 0.5f, heightPx * 0.5f))
+                        2 -> listOf(Offset(widthPx * 0.25f, heightPx * 0.5f), Offset(widthPx * 0.75f, heightPx * 0.5f))
+                        else -> {
+                            val cx = widthPx * 0.5f
+                            val cy = heightPx * 0.51f
+                            val rx = (widthPx * 0.37f).coerceAtLeast(48f)
+                            val ry = (heightPx * 0.36f).coerceAtLeast(42f)
+                            List(n) { idx ->
+                                val theta = -PI / 2.0 + (2.0 * PI * idx.toDouble()) / n.toDouble()
+                                Offset(
+                                    x = (cx + rx * cos(theta)).toFloat(),
+                                    y = (cy + ry * sin(theta)).toFloat()
+                                )
+                            }
+                        }
                     }
+                }
+
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    if (positions.isEmpty()) return@Canvas
 
                     // 1. Star Control Plane (Primary <-> Workers dashed green lines)
                     if (positions.size >= 2) {
                         val primaryPos = positions[0]
                         for (i in 1 until positions.size) {
-                            val disconnected = activeNodes[i].connectionState == NodeConnectionState.DISCONNECTED
+                            val disconnected = !ringNodes[i].isOnline
                             drawLine(
-                                color = if (disconnected) tokens.faultRed else tokens.meshGreen.copy(alpha = 0.55f),
+                                color = if (disconnected) tokens.faultRed else tokens.meshGreen.copy(alpha = 0.45f),
                                 start = primaryPos,
                                 end = positions[i],
-                                strokeWidth = 3f,
-                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                                strokeWidth = if (n <= 6) 2.8f else 2f,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(9f, 7f), 0f)
                             )
                         }
                     }
 
-                    // 2. Data Plane Pipeline Ring (Primary -> W1 -> W2 -> Primary directional arrows)
+                    // 2. Data Plane Pipeline Ring (Primary -> W1 -> ... -> Wk -> Primary directional arrows)
                     if (positions.size >= 2) {
                         for (i in positions.indices) {
                             val next = (i + 1) % positions.size
-                            val isDisconnected = activeNodes[i].connectionState == NodeConnectionState.DISCONNECTED ||
-                                activeNodes[next].connectionState == NodeConnectionState.DISCONNECTED
+                            val isDisconnected = !ringNodes[i].isOnline || !ringNodes[next].isOnline
                             val isActiveHop = isGenerating && activeHopIndex == i
                             val lineColor = when {
                                 isDisconnected -> tokens.faultRed.copy(alpha = 0.45f)
                                 isActiveHop -> tokens.pipelineCyan
-                                else -> tokens.pipelineCyan.copy(alpha = 0.45f)
+                                else -> tokens.pipelineCyan.copy(alpha = 0.48f)
                             }
                             drawDirectedEdge(
                                 start = positions[i],
                                 end = positions[next],
                                 color = lineColor,
-                                strokeWidth = if (isActiveHop) 6.5f else 3.5f,
-                                nodeRadius = 32f
+                                strokeWidth = if (isActiveHop) 6f else if (n <= 6) 3.4f else 2.4f,
+                                nodeRadius = nodeRadiusPx + 5f
                             )
                         }
                     }
 
                     // 3. Draw nodes
                     positions.forEachIndexed { idx, center ->
-                        val node = activeNodes[idx]
-                        val disconnected = node.connectionState == NodeConnectionState.DISCONNECTED
+                        val node = ringNodes[idx]
+                        val disconnected = !node.isOnline
                         val isActiveNode = isGenerating && activeHopIndex == idx
                         val ringColor = when {
                             disconnected -> tokens.faultRed
                             node.role == DeviceRole.PRIMARY -> tokens.meshGreen
-                            idx == 1 -> tokens.pipelineCyan
-                            else -> tokens.workerViolet
+                            else -> ringPalette[(idx % (ringPalette.size - 1)) + 1]
                         }
                         if (isActiveNode) {
                             drawCircle(
                                 color = ringColor.copy(alpha = 0.25f),
-                                radius = 38f,
+                                radius = nodeRadiusPx + 9f,
                                 center = center
                             )
                         }
                         drawCircle(
                             color = tokens.background,
-                            radius = 28f,
+                            radius = nodeRadiusPx,
                             center = center
                         )
                         drawCircle(
                             color = ringColor,
-                            radius = 28f,
+                            radius = nodeRadiusPx,
                             center = center,
-                            style = Stroke(width = if (isActiveNode) 5f else 3f)
+                            style = Stroke(width = if (isActiveNode) 4.5f else 2.8f)
                         )
                     }
                 }
 
-                // Overlay clean Compose text labels synced with topology positions
-                activeNodes.forEachIndexed { idx, node ->
-                    val alignment = when {
-                        activeNodes.size == 1 -> Alignment.Center
-                        activeNodes.size == 2 && idx == 0 -> Alignment.CenterStart
-                        activeNodes.size == 2 -> Alignment.CenterEnd
-                        idx == 0 -> Alignment.TopCenter
-                        idx == 1 -> Alignment.BottomEnd
-                        else -> Alignment.BottomStart
-                    }
-                    val padModifier = when {
-                        activeNodes.size == 2 && idx == 0 -> Modifier.padding(start = 18.dp)
-                        activeNodes.size == 2 -> Modifier.padding(end = 18.dp)
-                        idx == 0 -> Modifier.padding(top = 4.dp)
-                        else -> Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    }
+                // Dynamic polar-positioned node labels supporting 1..15+ nodes cleanly
+                val badgeWidthDp = when {
+                    n <= 4 -> 82.dp
+                    n <= 8 -> 66.dp
+                    else -> 54.dp
+                }
+                val badgeHeightDp = if (n <= 8) 36.dp else 28.dp
+                val halfBadgeW = with(density) { (badgeWidthDp / 2).toPx() }
+                val halfBadgeH = with(density) { (badgeHeightDp / 2).toPx() }
+
+                positions.forEachIndexed { idx, pos ->
+                    val node = ringNodes[idx]
+                    val offsetX = (pos.x - halfBadgeW).coerceIn(0f, (widthPx - halfBadgeW * 2).coerceAtLeast(0f))
+                    val offsetY = (pos.y - halfBadgeH).coerceIn(0f, (heightPx - halfBadgeH * 2).coerceAtLeast(0f))
                     Surface(
                         modifier = Modifier
-                            .align(alignment)
-                            .then(padModifier),
+                            .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                            .width(badgeWidthDp),
                         color = tokens.surfaceElevated.copy(alpha = 0.92f),
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(7.dp),
                         border = BorderStroke(
                             1.dp,
-                            if (node.connectionState == NodeConnectionState.DISCONNECTED) tokens.faultRed else tokens.borderSubtle
+                            if (!node.isOnline) tokens.faultRed else tokens.borderSubtle
                         )
                     ) {
                         Column(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = if (node.role == DeviceRole.PRIMARY) "Primary" else "Worker $idx",
+                                text = when {
+                                    node.role == DeviceRole.PRIMARY -> if (n <= 6) "Primary" else "P0"
+                                    n <= 5 -> "Worker $idx"
+                                    else -> "W$idx"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
+                                fontSize = if (n <= 6) 10.sp else 9.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = tokens.textPrimary
+                                color = tokens.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = node.shardAssignment?.layerLabel ?: node.connectionState.name.take(8),
+                                text = node.shardAssignment?.layerLabel ?: node.connectionState.name.take(5),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (node.connectionState == NodeConnectionState.DISCONNECTED) {
-                                    tokens.faultRed
-                                } else tokens.pipelineCyan
+                                fontSize = if (n <= 6) 9.sp else 8.sp,
+                                color = if (!node.isOnline) tokens.faultRed else tokens.pipelineCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Clip
                             )
                         }
                     }

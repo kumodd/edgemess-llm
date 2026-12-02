@@ -150,8 +150,8 @@ object ClusterModelCatalog {
             contextLength = 262144,
             parameterEstimate = 12_000_000_000L,
             estimatedWeightBytes = 7_121_861_440L,
-            recommendedMinNodes = 3,
-            summaryDescription = "Unified encoder-free 12B architecture projecting raw image & audio patches directly into the backbone with 256K p-RoPE context.",
+            recommendedMinNodes = 4,
+            summaryDescription = "Unified encoder-free 12B architecture projecting raw image & audio patches directly into the backbone with 256K p-RoPE context (3–5 phones ideal).",
             capabilities = listOf(
                 ModelCapabilityTag.VISION_OCR,
                 ModelCapabilityTag.AUDIO_SPEECH,
@@ -180,8 +180,8 @@ object ClusterModelCatalog {
             contextLength = 262144,
             parameterEstimate = 25_200_000_000L,
             estimatedWeightBytes = 16_947_541_728L,
-            recommendedMinNodes = 3,
-            summaryDescription = "25.2B total / 3.8B active Mixture-of-Experts with mmap sparse expert routing, Vision, Thinking Mode, and 256K context.",
+            recommendedMinNodes = 6,
+            summaryDescription = "25.2B total / 3.8B active Mixture-of-Experts with mmap sparse expert routing, Vision, Thinking Mode, and 256K context (5–8 phones ideal).",
             capabilities = listOf(
                 ModelCapabilityTag.MOE_SPARSE,
                 ModelCapabilityTag.VISION_OCR,
@@ -210,8 +210,8 @@ object ClusterModelCatalog {
             contextLength = 262144,
             parameterEstimate = 30_700_000_000L,
             estimatedWeightBytes = 18_323_733_440L,
-            recommendedMinNodes = 3,
-            summaryDescription = "Flagship 60-layer dense Gemma 4 (5:1 local/global hybrid p-RoPE attention, d_model=5376, 256K ctx) for AIME math & complex code.",
+            recommendedMinNodes = 7,
+            summaryDescription = "Flagship 60-layer dense Gemma 4 (5:1 local/global hybrid p-RoPE attention, d_model=5376, 256K ctx) pooled across 6–10 phones.",
             capabilities = listOf(
                 ModelCapabilityTag.VISION_OCR,
                 ModelCapabilityTag.DEEP_REASONING,
@@ -651,6 +651,9 @@ object ClusterModelCatalog {
         }
 
         val minNodes = when {
+            raw.estimatedTotalWeightsBytes >= 16_000_000_000L -> 7
+            raw.estimatedTotalWeightsBytes >= 11_000_000_000L -> 5
+            raw.estimatedTotalWeightsBytes >= 6_500_000_000L -> 4
             raw.estimatedTotalWeightsBytes >= 4_200_000_000L -> 3
             raw.estimatedTotalWeightsBytes >= 1_800_000_000L -> 2
             else -> 1
@@ -688,13 +691,14 @@ object ClusterModelCatalog {
         val plan = ShardPlanner.computePlan(
             nodes = onlineNodes,
             model = model,
-            requestedContextTokens = requestedContext
+            requestedContextTokens = requestedContext,
+            maxDevices = maxOf(onlineNodes.size, 15)
         )
         val availClusterRam = onlineNodes.sumOf { it.availableRamBytes }
         val nodeCount = onlineNodes.size
 
         return when {
-            nodeCount >= model.recommendedMinNodes && plan.feasible && !plan.exceedsThreeNodeTarget -> ModelClusterFit(
+            plan.feasible && !plan.exceedsThreeNodeTarget -> ModelClusterFit(
                 status = FitStatus.OPTIMAL,
                 badgeLabel = "Optimal • ${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node",
                 detailMessage = "Fits comfortably across $nodeCount connected phone${if (nodeCount == 1) "" else "s"}",
@@ -702,7 +706,7 @@ object ClusterModelCatalog {
                 totalModelRamBytes = model.estimatedTotalWeightsBytes,
                 availableClusterRamBytes = availClusterRam
             )
-            nodeCount < model.recommendedMinNodes && plan.peakEstimatedRamBytes <= 3_400_000_000L -> ModelClusterFit(
+            nodeCount < model.recommendedMinNodes && plan.peakEstimatedRamBytes <= 3_600_000_000L -> ModelClusterFit(
                 status = FitStatus.COMPATIBLE,
                 badgeLabel = "Runs (${model.recommendedMinNodes} phones ideal) • ${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node",
                 detailMessage = "Connect ${model.recommendedMinNodes} phones for lower per-device RAM",
@@ -713,7 +717,7 @@ object ClusterModelCatalog {
             else -> ModelClusterFit(
                 status = FitStatus.CONSTRAINED,
                 badgeLabel = "${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node • High RAM",
-                detailMessage = "Connect 3 high-RAM devices or use sparse mmap paging",
+                detailMessage = "Connect ${maxOf(model.recommendedMinNodes, nodeCount + 1)}+ phones or use sparse mmap paging",
                 peakNodeRamBytes = plan.peakEstimatedRamBytes,
                 totalModelRamBytes = model.estimatedTotalWeightsBytes,
                 availableClusterRamBytes = availClusterRam

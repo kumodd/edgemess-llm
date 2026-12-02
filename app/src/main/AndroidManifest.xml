@@ -13,7 +13,7 @@
         android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
 
-    <!-- Android 11-12 (API 30-32) Wi-Fi Direct peer discovery -->
+    <!-- Android 9-12 (API 28-32) Wi-Fi Direct peer discovery -->
     <uses-permission
         android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="32" />

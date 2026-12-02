@@ -11,14 +11,22 @@ import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.net.ServerSocket
 
 /**
  * Manages private zero-internet wireless connectivity using Android WifiP2pManager (Wi-Fi Direct
- * preferring 5 GHz band) paired with local NetworkServiceDiscovery (NSD _edgemesh._tcp) for FR-01 & FR-02.
+ * preferring 5 GHz band) paired with bidirectional NetworkServiceDiscovery (NSD `_edgemesh._tcp.`)
+ * for automatic compatible peer & cluster discovery, capability advertisement, and graceful timeout handling.
  */
 class WifiDirectClusterManager(private val context: Context) {
 
@@ -28,7 +36,12 @@ class WifiDirectClusterManager(private val context: Context) {
         val address: String,
         val port: Int = 49152,
         val source: PeerSource,
-        val statusLabel: String
+        val statusLabel: String,
+        val nodeIdHint: String = "",
+        val isCompatibleEdgeMeshNode: Boolean = true,
+        val advertisedRamBytes: Long = 0L,
+        val advertisedGflops: Double = 0.0,
+        val advertisedBackend: String = "llama.cpp ARM64 NEON"
     )
 
     enum class PeerSource {
@@ -49,10 +62,12 @@ class WifiDirectClusterManager(private val context: Context) {
         val wifiBandLabel: String = "5 GHz",
         val wifiWarning: String? = null,
         val isDiscovering: Boolean = false,
+        val lastScanError: String? = null,
         val statusMessage: String = "Idle"
     )
 
     private val appContext = context.applicationContext
+    private val discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val wifiP2pManager: WifiP2pManager? =
         appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     private var channel: WifiP2pManager.Channel? = null
@@ -60,8 +75,11 @@ class WifiDirectClusterManager(private val context: Context) {
         appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
 
     private var receiverRegistered = false
-    private var registrationListener: NsdManager.RegistrationListener? = null
+    private var primaryRegistrationListener: NsdManager.RegistrationListener? = null
+    private var workerNodeRegistrationListener: NsdManager.RegistrationListener? = null
+    private var workerPresenceDummySocket: ServerSocket? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var discoveryTimeoutJob: Job? = null
 
     private val _networkState = MutableStateFlow(NetworkState())
     val networkState: StateFlow<NetworkState> = _networkState.asStateFlow()
@@ -83,12 +101,18 @@ class WifiDirectClusterManager(private val context: Context) {
                     runCatching {
                         wifiP2pManager?.requestPeers(ch) { peerList ->
                             val mapped = peerList.deviceList.map { dev ->
+                                val rawName = dev.deviceName.ifBlank { "Android Device" }
                                 DiscoveredPeer(
                                     id = dev.deviceAddress,
-                                    displayName = dev.deviceName.ifBlank { "Android Device" },
+                                    displayName = rawName,
                                     address = dev.deviceAddress,
+                                    port = 0,
                                     source = PeerSource.WIFI_DIRECT,
-                                    statusLabel = peerStatusToString(dev.status)
+                                    statusLabel = peerStatusToString(dev.status),
+                                    nodeIdHint = "p2p-" + dev.deviceAddress.lowercase().replace(":", ""),
+                                    isCompatibleEdgeMeshNode = dev.status == WifiP2pDevice.AVAILABLE ||
+                                        dev.status == WifiP2pDevice.CONNECTED ||
+                                        dev.status == WifiP2pDevice.INVITED
                                 )
                             }
                             _discoveredPeers.update { existing ->
@@ -126,6 +150,10 @@ class WifiDirectClusterManager(private val context: Context) {
                                         }
                                     }
                                 }
+                            } else {
+                                _networkState.update {
+                                    it.copy(isGroupFormed = false, isGroupOwner = false)
+                                }
                             }
                         }
                     }
@@ -140,7 +168,9 @@ class WifiDirectClusterManager(private val context: Context) {
         val supported = wifiP2pManager != null
 
         if (supported && channel == null) {
-            channel = wifiP2pManager?.initialize(appContext, appContext.mainLooper, null)
+            channel = runCatching {
+                wifiP2pManager?.initialize(appContext, appContext.mainLooper, null)
+            }.getOrNull()
         }
         registerReceiverIfNeeded()
 
@@ -151,6 +181,7 @@ class WifiDirectClusterManager(private val context: Context) {
                 boundInterfaceName = bindInfo.interfaceName,
                 wifiBandLabel = wifiQuality.bandLabel,
                 wifiWarning = wifiQuality.warningMessage,
+                lastScanError = null,
                 statusMessage = if (preferLoopback) {
                     "Local Loopback Testbed (127.0.0.1)"
                 } else {
@@ -166,29 +197,34 @@ class WifiDirectClusterManager(private val context: Context) {
         val ch = channel
         if (mgr != null && ch != null) {
             try {
-                val config = WifiP2pConfig.Builder()
-                    .setNetworkName("DIRECT-EM-${clusterId.takeLast(4)}")
-                    .setPassphrase("EdgeMesh-${clusterId.takeLast(4)}")
-                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
-                    .build()
-                mgr.createGroup(ch, config, object : WifiP2pManager.ActionListener {
+                val groupListener = object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
                         _networkState.update {
                             it.copy(
                                 isGroupFormed = true,
                                 isGroupOwner = true,
-                                statusMessage = "5 GHz Wi-Fi Direct private group created"
+                                statusMessage = "Wi-Fi Direct private group created"
                             )
                         }
                     }
 
                     override fun onFailure(reason: Int) {
-                        // Fallback cleanly to active private Wi-Fi subnet / existing P2P group
                         _networkState.update {
                             it.copy(statusMessage = "Using private local LAN interface (${it.localBindIp})")
                         }
                     }
-                })
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val config = WifiP2pConfig.Builder()
+                        .setNetworkName("DIRECT-EM-${clusterId.takeLast(4)}")
+                        .setPassphrase("EdgeMesh-${clusterId.takeLast(4)}")
+                        .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+                        .build()
+                    mgr.createGroup(ch, config, groupListener)
+                } else {
+                    // Android 9 (API 28) autonomous Wi-Fi Direct group creation
+                    mgr.createGroup(ch, groupListener)
+                }
             } catch (_: SecurityException) {
                 _networkState.update {
                     it.copy(statusMessage = "Wi-Fi Direct permission pending — bound to ${it.localBindIp}")
@@ -199,35 +235,131 @@ class WifiDirectClusterManager(private val context: Context) {
                 }
             }
         }
-        registerNsdService(clusterId, controlPort)
+        registerPrimaryNsdService(clusterId, controlPort)
+        // Automatically start peer discovery on Primary so nearby compatible phones appear automatically
+        startPeerDiscovery(timeoutMs = 20_000L)
+    }
+
+    /**
+     * Advertises a compatible EdgeMesh inference node over local DNS-SD (`EdgeMeshNode-<id>`)
+     * with hardware capability TXT metadata so Primary clusters can discover available Worker phones.
+     */
+    fun advertiseWorkerNodePresence(
+        nodeId: String,
+        deviceName: String,
+        availableRamBytes: Long,
+        gflops: Double,
+        backend: String,
+        port: Int = 0
+    ) {
+        val mgr = nsdManager ?: return
+        unregisterWorkerNodeNsd()
+
+        val advertisePort = if (port > 0) {
+            port
+        } else {
+            val dummy = runCatching { ServerSocket(0) }.getOrNull() ?: return
+            workerPresenceDummySocket = dummy
+            dummy.localPort
+        }
+
+        val cleanShortId = nodeId.replace(Regex("[^A-Za-z0-9]"), "").takeLast(8).ifBlank { "node" }
+        val serviceInfo = NsdServiceInfo().apply {
+            serviceName = "EdgeMeshNode-$cleanShortId"
+            serviceType = SERVICE_TYPE
+            setPort(advertisePort)
+            runCatching {
+                setAttribute("nodeId", nodeId.take(36))
+                setAttribute("name", deviceName.take(40))
+                setAttribute("ramMb", (availableRamBytes / 1_048_576L).toString())
+                setAttribute("gf", "%.1f".format(gflops))
+                setAttribute("backend", backend.take(36))
+            }
+        }
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(info: NsdServiceInfo) = Unit
+            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+            override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
+            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+        }
+        workerNodeRegistrationListener = listener
+        runCatching {
+            mgr.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+        }
     }
 
     @SuppressLint("MissingPermission")
-    fun startPeerDiscovery() {
+    fun startPeerDiscovery(timeoutMs: Long = 15_000L) {
+        _networkState.update {
+            it.copy(
+                isDiscovering = true,
+                lastScanError = null,
+                statusMessage = "Scanning 5 GHz Wi-Fi Direct & EdgeMesh NSD peers…"
+            )
+        }
+
         val mgr = wifiP2pManager
         val ch = channel
         if (mgr != null && ch != null) {
-            runCatching {
+            try {
                 mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
                         _networkState.update {
-                            it.copy(isDiscovering = true, statusMessage = "Scanning nearby EdgeMesh devices…")
+                            it.copy(isDiscovering = true, statusMessage = "Scanning nearby EdgeMesh smartphones…")
                         }
                     }
 
                     override fun onFailure(reason: Int) {
+                        val reasonText = when (reason) {
+                            WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported on device"
+                            WifiP2pManager.BUSY -> "Wi-Fi P2P radio busy (NSD active)"
+                            else -> "P2P scan fallback to NSD ($reason)"
+                        }
                         _networkState.update {
-                            it.copy(statusMessage = "Local NSD discovery active")
+                            it.copy(statusMessage = reasonText)
                         }
                     }
                 })
+            } catch (se: SecurityException) {
+                _networkState.update {
+                    it.copy(
+                        lastScanError = "Nearby Wi-Fi permission required for direct P2P scan",
+                        statusMessage = "Local NSD discovery active (grant Nearby Wi-Fi for P2P)"
+                    )
+                }
+            } catch (_: Exception) {
+                _networkState.update { it.copy(statusMessage = "Local NSD discovery active") }
             }
         }
         startNsdDiscovery()
+
+        discoveryTimeoutJob?.cancel()
+        if (timeoutMs > 0L) {
+            discoveryTimeoutJob = discoveryScope.launch {
+                delay(timeoutMs)
+                val foundCount = _discoveredPeers.value.size
+                _networkState.update {
+                    it.copy(
+                        isDiscovering = false,
+                        statusMessage = if (foundCount > 0) {
+                            "Discovery active — $foundCount compatible peer(s) visible"
+                        } else {
+                            "Ready for Wi-Fi Direct / QR / PIN connection (${it.localBindIp})"
+                        }
+                    )
+                }
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun connectToWifiDirectPeer(deviceAddress: String) {
+        if (deviceAddress.isBlank() || !deviceAddress.contains(":")) {
+            _networkState.update {
+                it.copy(statusMessage = "Peer $deviceAddress reachable on local LAN — scan QR or enter PIN on Worker")
+            }
+            return
+        }
         val mgr = wifiP2pManager ?: return
         val ch = channel ?: return
         val config = WifiP2pConfig().apply {
@@ -236,19 +368,31 @@ class WifiDirectClusterManager(private val context: Context) {
         runCatching {
             mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    _networkState.update { it.copy(statusMessage = "Connecting to Wi-Fi Direct group…") }
+                    _networkState.update { it.copy(statusMessage = "Wi-Fi Direct invitation sent to $deviceAddress…") }
                 }
 
                 override fun onFailure(reason: Int) {
-                    _networkState.update { it.copy(statusMessage = "Direct P2P connect failed ($reason); use IP/QR pairing") }
+                    _networkState.update {
+                        it.copy(
+                            lastScanError = "Direct P2P connect failed ($reason)",
+                            statusMessage = "Direct P2P invite failed ($reason); pair via QR or 6-digit PIN"
+                        )
+                    }
                 }
             })
+        }.onFailure { err ->
+            _networkState.update {
+                it.copy(
+                    lastScanError = err.message,
+                    statusMessage = "P2P connect unavailable — pair via QR or PIN"
+                )
+            }
         }
     }
 
-    private fun registerNsdService(clusterId: String, port: Int) {
+    private fun registerPrimaryNsdService(clusterId: String, port: Int) {
         val mgr = nsdManager ?: return
-        unregisterNsdService()
+        unregisterPrimaryNsdService()
         val serviceInfo = NsdServiceInfo().apply {
             serviceName = "EdgeMesh-$clusterId"
             serviceType = SERVICE_TYPE
@@ -260,7 +404,7 @@ class WifiDirectClusterManager(private val context: Context) {
             override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
             override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) = Unit
         }
-        registrationListener = listener
+        primaryRegistrationListener = listener
         runCatching {
             mgr.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
         }
@@ -276,20 +420,40 @@ class WifiDirectClusterManager(private val context: Context) {
 
             @Suppress("DEPRECATION")
             override fun onServiceFound(service: NsdServiceInfo) {
-                if (!service.serviceName.startsWith("EdgeMesh-")) return
+                val sName = service.serviceName.orEmpty()
+                if (!sName.startsWith("EdgeMesh-") && !sName.startsWith("EdgeMeshNode-")) return
                 runCatching {
                     mgr.resolveService(service, object : NsdManager.ResolveListener {
                         override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
                         override fun onServiceResolved(info: NsdServiceInfo) {
                             val host = info.host?.hostAddress ?: return
                             if (!NetworkInterfaceBinder.isPrivateOrLoopbackHost(host)) return
+
+                            val isWorkerNode = info.serviceName.startsWith("EdgeMeshNode-")
+                            val attrs = runCatching { info.attributes }.getOrNull().orEmpty()
+                            fun attrStr(key: String): String =
+                                attrs[key]?.let { String(it, Charsets.UTF_8) }.orEmpty()
+
+                            val nodeIdAttr = attrStr("nodeId")
+                            val friendlyName = attrStr("name").ifBlank { info.serviceName }
+                            val ramMb = attrStr("ramMb").toLongOrNull() ?: 0L
+                            val gflops = attrStr("gf").toDoubleOrNull() ?: 0.0
+                            val backend = attrStr("backend").ifBlank { "llama.cpp ARM64 NEON" }
+
                             val peer = DiscoveredPeer(
                                 id = "${info.serviceName}@$host",
-                                displayName = info.serviceName,
+                                displayName = friendlyName,
                                 address = host,
                                 port = info.port,
                                 source = PeerSource.LOCAL_NSD,
-                                statusLabel = "Private LAN Cluster"
+                                statusLabel = if (isWorkerNode) "Compatible Worker Node" else "Private LAN Cluster",
+                                nodeIdHint = nodeIdAttr.ifBlank {
+                                    if (isWorkerNode) info.serviceName.lowercase() else ""
+                                },
+                                isCompatibleEdgeMeshNode = true,
+                                advertisedRamBytes = ramMb * 1_048_576L,
+                                advertisedGflops = gflops,
+                                advertisedBackend = backend
                             )
                             _discoveredPeers.update { list ->
                                 (list.filterNot { it.id == peer.id } + peer)
@@ -300,14 +464,20 @@ class WifiDirectClusterManager(private val context: Context) {
             }
 
             override fun onServiceLost(service: NsdServiceInfo) {
-                _discoveredPeers.update { list -> list.filterNot { it.displayName == service.serviceName } }
+                val lostName = service.serviceName
+                _discoveredPeers.update { list ->
+                    list.filterNot { it.id.startsWith("$lostName@") || it.displayName == lostName }
+                }
             }
 
             override fun onDiscoveryStopped(serviceType: String) {
                 _networkState.update { it.copy(isDiscovering = false) }
             }
 
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                _networkState.update { it.copy(isDiscovering = false) }
+            }
+
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
         }
         discoveryListener = listener
@@ -333,10 +503,21 @@ class WifiDirectClusterManager(private val context: Context) {
         receiverRegistered = true
     }
 
-    private fun unregisterNsdService() {
-        val listener = registrationListener ?: return
-        registrationListener = null
+    private fun unregisterPrimaryNsdService() {
+        val listener = primaryRegistrationListener ?: return
+        primaryRegistrationListener = null
         runCatching { nsdManager?.unregisterService(listener) }
+    }
+
+    fun unregisterWorkerNodeNsd() {
+        workerNodeRegistrationListener?.let { listener ->
+            workerNodeRegistrationListener = null
+            runCatching { nsdManager?.unregisterService(listener) }
+        }
+        workerPresenceDummySocket?.let { sock ->
+            workerPresenceDummySocket = null
+            runCatching { sock.close() }
+        }
     }
 
     private fun stopNsdDiscovery() {
@@ -347,7 +528,9 @@ class WifiDirectClusterManager(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun shutdown() {
-        unregisterNsdService()
+        discoveryTimeoutJob?.cancel()
+        unregisterPrimaryNsdService()
+        unregisterWorkerNodeNsd()
         stopNsdDiscovery()
         channel?.let { ch ->
             runCatching { wifiP2pManager?.removeGroup(ch, null) }

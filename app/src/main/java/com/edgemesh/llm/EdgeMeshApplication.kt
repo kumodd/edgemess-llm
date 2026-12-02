@@ -2,6 +2,7 @@ package com.edgemesh.llm
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import com.edgemesh.llm.cluster.ClusterManager
 import com.edgemesh.llm.cluster.ClusterSessionStore
 import com.edgemesh.llm.cluster.PrimaryClusterCoordinator
 import com.edgemesh.llm.cluster.WorkerNodeEngine
@@ -30,6 +31,9 @@ class EdgeMeshApplication : Application() {
     lateinit var workerEngine: WorkerNodeEngine
         private set
 
+    lateinit var clusterManager: ClusterManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         sessionStore = ClusterSessionStore(this)
@@ -39,6 +43,12 @@ class EdgeMeshApplication : Application() {
             context = this,
             sessionStore = sessionStore,
             wifiManager = wifiClusterManager
+        )
+        clusterManager = ClusterManager(
+            wifiManager = wifiClusterManager,
+            primaryCoordinator = primaryCoordinator,
+            workerEngine = workerEngine,
+            sessionStore = sessionStore
         )
 
         // Automatically resume active Primary or Worker cluster session in background if persisted
@@ -66,8 +76,7 @@ class EdgeMeshApplication : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
-            primaryCoordinator.onCriticalMemoryPressure()
-            workerEngine.onCriticalMemoryPressure()
+            clusterManager.handleMemoryPressure()
         }
     }
 }

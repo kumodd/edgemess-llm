@@ -86,14 +86,14 @@ class EphemeralTlsIdentity(
         val ctx = buildSslContext(requirePinnedPeer = requirePinnedPeer, expectedSinglePeerPin = null)
         val server = ctx.serverSocketFactory.createServerSocket() as SSLServerSocket
         server.reuseAddress = true
-        server.enabledProtocols = arrayOf("TLSv1.3")
+        server.enabledProtocols = selectSupportedTlsProtocols(server.supportedProtocols)
         server.needClientAuth = true
-        server.bind(InetSocketAddress(bindAddress, port), 16)
+        server.bind(InetSocketAddress(bindAddress, port), 32)
         return server
     }
 
     /**
-     * Creates a TLS 1.3 client SSLSocket connected to [host]:[port].
+     * Creates a TLS 1.3 (or TLS 1.2 on Android 9 API 28) client SSLSocket connected to [host]:[port].
      * If [expectedPeerFingerprint] is non-null (from QR code or prior SPAKE2 pairing), the server certificate
      * is strictly verified against that SHA-256 fingerprint during the TLS handshake.
      */
@@ -108,10 +108,19 @@ class EphemeralTlsIdentity(
             expectedSinglePeerPin = expectedPeerFingerprint?.lowercase()
         )
         val socket = ctx.socketFactory.createSocket() as SSLSocket
-        socket.enabledProtocols = arrayOf("TLSv1.3")
+        socket.enabledProtocols = selectSupportedTlsProtocols(socket.supportedProtocols)
         socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
         socket.startHandshake()
         return socket
+    }
+
+    /**
+     * Prefers TLS 1.3 whenever supported (Android 10+ / API 29+ & JVM) while allowing TLS 1.2
+     * mutual ECDSA authentication so Android 9 (API 28) smartphones interoperate seamlessly.
+     */
+    private fun selectSupportedTlsProtocols(supported: Array<String>): Array<String> {
+        val modern = supported.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+        return if (modern.isNotEmpty()) modern.toTypedArray() else supported
     }
 
     private fun buildSslContext(

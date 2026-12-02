@@ -48,7 +48,13 @@ class PrimaryClusterService : Service() {
             acquire()
         }
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "EdgeMeshLLM::PrimaryWifiLock")?.apply {
+        val wifiLockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wm?.createWifiLock(wifiLockMode, "EdgeMeshLLM::PrimaryWifiLock")?.apply {
             setReferenceCounted(false)
             acquire()
         }

@@ -39,6 +39,8 @@ object ModelTransferChannel {
         val success: Boolean,
         val bytesTransferred: Long,
         val actualSha256: String,
+        val durationMs: Long = 0L,
+        val throughputMbps: Double = 0.0,
         val errorMessage: String = ""
     )
 
@@ -103,6 +105,7 @@ object ModelTransferChannel {
         onProgress: (Float) -> Unit
     ): TransferResult = withContext(Dispatchers.IO) {
         var socket: SSLSocket? = null
+        val startNs = System.nanoTime()
         try {
             val expectedSha = assignment.expectedSha256.ifBlank {
                 computeRangeSha256(sourceGgufFile, assignment.fileStartOffset, assignment.transferBytes)
@@ -173,13 +176,23 @@ object ModelTransferChannel {
 
             val finalStatus = inp.readByte()
             val workerActualSha = inp.readUTF()
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            val mbps = (sent.toDouble() * 8.0) / (elapsedMs.toDouble() * 1_000.0)
             if (finalStatus == STATUS_COMPLETE_OK && workerActualSha.equals(expectedSha, ignoreCase = true)) {
-                TransferResult(success = true, bytesTransferred = sent, actualSha256 = workerActualSha)
+                TransferResult(
+                    success = true,
+                    bytesTransferred = sent,
+                    actualSha256 = workerActualSha,
+                    durationMs = elapsedMs,
+                    throughputMbps = mbps
+                )
             } else {
                 TransferResult(
                     success = false,
                     bytesTransferred = sent,
                     actualSha256 = workerActualSha,
+                    durationMs = elapsedMs,
+                    throughputMbps = mbps,
                     errorMessage = "Final SHA-256 mismatch (expected=${expectedSha.take(12)}, got=${workerActualSha.take(12)})"
                 )
             }

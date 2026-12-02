@@ -120,7 +120,7 @@ fun RoleSelectionScreen(
             }
 
             Text(
-                text = "Pool 2–3 Android smartphones over private 5/6 GHz Wi-Fi Direct to run 9B quantized language models locally with zero cloud dependency.",
+                text = "Pool 2–15+ Android smartphones over private 5/6 GHz Wi-Fi Direct to run frontier quantized language models locally with zero cloud dependency.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.textMuted
             )
@@ -135,7 +135,7 @@ fun RoleSelectionScreen(
 
             RoleOptionCard(
                 title = "Create New Cluster (Primary)",
-                subtitle = "Host the chat interface, pair 1–2 nearby Android phones securely, slice GGUF weights, and orchestrate the pipeline ring.",
+                subtitle = "Host the chat interface, discover & pair nearby Android phones dynamically (2–15+ configurable), slice GGUF weights, and orchestrate the pipeline ring.",
                 badge = "ORCHESTRATOR",
                 icon = Icons.Rounded.Hub,
                 accentColor = tokens.meshGreen,
@@ -160,8 +160,8 @@ fun RoleSelectionScreen(
             )
 
             RoleOptionCard(
-                title = "3-Node Local Loopback Testbed",
-                subtitle = "Run 1 Primary + 2 real TLS 1.3 Worker engines over local loopback to test SPAKE2 pairing, SHA-256 sharding, pipeline chat, and 3→2 failover on one phone.",
+                title = "Multi-Phone Local Loopback Testbed",
+                subtitle = "Launch 1 Primary + dynamic real TLS 1.3 Worker engines over local loopback (scale from 3 up to 15+ nodes live) to test SPAKE2 pairing, sharding, chat, and failover on one phone.",
                 badge = "DEMO CLUSTER",
                 icon = Icons.Rounded.Science,
                 accentColor = tokens.workerViolet,

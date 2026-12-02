@@ -36,15 +36,15 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val app = application as? EdgeMeshApplication ?: return
-        val saved = app.sessionStore.read()
+        val saved = app.clusterManager.readPersistedSession()
         when (saved.activeRole) {
             com.edgemesh.llm.model.DeviceRole.PRIMARY -> {
                 runCatching { com.edgemesh.llm.service.PrimaryClusterService.start(app) }
-                app.primaryCoordinator.ensureSessionActiveAndHealthy()
+                app.clusterManager.ensurePrimarySessionHealthy()
             }
             com.edgemesh.llm.model.DeviceRole.WORKER -> {
                 runCatching { com.edgemesh.llm.service.WorkerForegroundService.start(app) }
-                app.workerEngine.nudgeReconnectIfNeeded()
+                app.clusterManager.nudgeWorkerReconnect()
             }
             com.edgemesh.llm.model.DeviceRole.UNASSIGNED -> Unit
         }
@@ -158,7 +158,20 @@ class MainActivity : ComponentActivity() {
                             onSelectModel = { vm.selectModel(it) },
                             onDistributeAndStart = { vm.distributeAndLaunchChat() },
                             onOpenWorkspace = { vm.openWorkspaceIfReady() },
-                            onRequestPermissions = { requestClusterPermissions() }
+                            onRequestPermissions = { requestClusterPermissions() },
+                            onScanDevices = {
+                                requestClusterPermissions()
+                                vm.scanForClusterDevices()
+                            },
+                            onConnectDiscoveredPeer = { peerId -> vm.connectDiscoveredDevice(peerId) },
+                            onDisconnectDevice = { nodeId -> vm.disconnectClusterDevice(nodeId) },
+                            onToggleParticipation = { nodeId, mode -> vm.setDeviceParticipationMode(nodeId, mode) },
+                            onSetMaxDevices = { count -> vm.setMaxClusterDevices(count) },
+                            onExpandDeviceCeiling = { vm.expandConfigurableDeviceCeiling() },
+                            onSetAutoSelect = { enabled -> vm.setAutoSelectOptimalDevices(enabled) },
+                            onApplyRecommended = { vm.applyRecommendedClusterSize() },
+                            onSpawnDemoPhone = { vm.spawnAdditionalTestbedPhone() },
+                            onHandleAlertAction = { alert -> vm.handleAlertAction(alert) }
                         )
                     }
 
@@ -204,7 +217,20 @@ class MainActivity : ComponentActivity() {
                             onRemoveAttachment = { vm.removePendingAttachment(it) },
                             onImportGguf = { ggufPickerLauncher.launch(arrayOf("*/*")) },
                             onMinimizeToBackground = { moveTaskToBack(true) },
-                            onShutdownCluster = { vm.shutdownAndReturnHome() }
+                            onShutdownCluster = { vm.shutdownAndReturnHome() },
+                            isDiscoveringPeers = networkState.isDiscovering,
+                            onScanDevices = {
+                                requestClusterPermissions()
+                                vm.scanForClusterDevices()
+                            },
+                            onConnectDiscoveredPeer = { peerId -> vm.connectDiscoveredDevice(peerId) },
+                            onDisconnectDevice = { nodeId -> vm.disconnectClusterDevice(nodeId) },
+                            onToggleParticipation = { nodeId, mode -> vm.setDeviceParticipationMode(nodeId, mode) },
+                            onSetMaxDevices = { count -> vm.setMaxClusterDevices(count) },
+                            onExpandDeviceCeiling = { vm.expandConfigurableDeviceCeiling() },
+                            onSetAutoSelect = { enabled -> vm.setAutoSelectOptimalDevices(enabled) },
+                            onApplyRecommended = { vm.applyRecommendedClusterSize() },
+                            onSpawnDemoPhone = { vm.spawnAdditionalTestbedPhone() }
                         )
                     }
                 }

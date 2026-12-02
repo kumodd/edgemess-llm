@@ -3,6 +3,7 @@ package com.edgemesh.llm.cluster
 import android.content.Context
 import android.os.Build
 import com.edgemesh.llm.model.ChatMessage
+import com.edgemesh.llm.model.ClusterConfig
 import com.edgemesh.llm.model.DeviceRole
 import com.edgemesh.llm.model.ShardAssignment
 import com.edgemesh.llm.security.PairingPayload
@@ -30,7 +31,8 @@ class ClusterSessionStore(context: Context) {
         val certificateBase64: String = "",
         val pinnedWorkerFingerprints: List<String> = emptyList(),
         val lastVerifiedAssignments: List<ShardAssignment> = emptyList(),
-        val messages: List<ChatMessage> = emptyList()
+        val messages: List<ChatMessage> = emptyList(),
+        val clusterConfig: ClusterConfig = ClusterConfig()
     )
 
     @Serializable
@@ -92,7 +94,8 @@ class ClusterSessionStore(context: Context) {
         isReady: Boolean,
         modelPath: String,
         pinnedPeers: List<String>,
-        verifiedAssignments: List<ShardAssignment>? = null
+        verifiedAssignments: List<ShardAssignment>? = null,
+        clusterConfig: ClusterConfig? = null
     ) = synchronized(lock) {
         val cur = cached.primarySession ?: return@synchronized
         updateInternal {
@@ -102,7 +105,8 @@ class ClusterSessionStore(context: Context) {
                     selectedModelPath = modelPath.ifBlank { cur.selectedModelPath },
                     pinnedWorkerFingerprints = pinnedPeers,
                     lastVerifiedAssignments = verifiedAssignments?.takeIf { a -> a.isNotEmpty() } ?: cur.lastVerifiedAssignments,
-                    messages = messages.filter { m -> !m.isStreaming }.takeLast(40)
+                    messages = messages.filter { m -> !m.isStreaming }.takeLast(40),
+                    clusterConfig = clusterConfig ?: cur.clusterConfig
                 )
             )
         }

@@ -18,17 +18,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.BatteryStd
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Smartphone
-import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,7 +34,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -62,13 +56,18 @@ import androidx.compose.ui.unit.dp
 import com.edgemesh.llm.cluster.ClusterModelCatalog
 import com.edgemesh.llm.cluster.PrimaryClusterCoordinator
 import com.edgemesh.llm.cluster.ShardPlanner
-import com.edgemesh.llm.model.ClusterNodeState
+import com.edgemesh.llm.model.ClusterAlert
 import com.edgemesh.llm.model.ClusterStage
-import com.edgemesh.llm.model.DeviceRole
 import com.edgemesh.llm.model.GgufModelMetadata
-import com.edgemesh.llm.model.NodeConnectionState
+import com.edgemesh.llm.model.NodeParticipationMode
 import com.edgemesh.llm.network.WifiDirectClusterManager
+import com.edgemesh.llm.ui.components.AlertActionBanner
+import com.edgemesh.llm.ui.components.ClusterDynamicSummaryCard
+import com.edgemesh.llm.ui.components.ClusterScalingControlsCard
+import com.edgemesh.llm.ui.components.DeviceDetailsDialog
+import com.edgemesh.llm.ui.components.DiscoveredPeerItemCard
 import com.edgemesh.llm.ui.components.DownloadCustomModelDialog
+import com.edgemesh.llm.ui.components.DynamicClusterNodeCard
 import com.edgemesh.llm.ui.components.LayerSplitBar
 import com.edgemesh.llm.ui.components.ModelCatalogOptionCard
 import com.edgemesh.llm.ui.components.PairingQrCard
@@ -92,11 +91,22 @@ fun ClusterSetupScreen(
     onSelectModel: (GgufModelMetadata) -> Unit,
     onDistributeAndStart: () -> Unit,
     onOpenWorkspace: () -> Unit,
-    onRequestPermissions: () -> Unit
+    onRequestPermissions: () -> Unit,
+    onScanDevices: () -> Unit = {},
+    onConnectDiscoveredPeer: (String) -> Unit = {},
+    onDisconnectDevice: (String) -> Unit = {},
+    onToggleParticipation: (String, NodeParticipationMode) -> Unit = { _, _ -> },
+    onSetMaxDevices: (Int) -> Unit = {},
+    onExpandDeviceCeiling: () -> Unit = {},
+    onSetAutoSelect: (Boolean) -> Unit = {},
+    onApplyRecommended: () -> Unit = {},
+    onSpawnDemoPhone: () -> Unit = {},
+    onHandleAlertAction: (ClusterAlert) -> Unit = {}
 ) {
     val tokens = EdgeMeshThemeTokens.colors
     var selectedFilter by rememberSaveable { mutableStateOf("All") }
     var showCustomUrlDialog by rememberSaveable { mutableStateOf(false) }
+    var inspectedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val isDistributing = state.stage == ClusterStage.DISTRIBUTING_MODEL ||
         state.stage == ClusterStage.VERIFYING_SHARDS ||
@@ -104,19 +114,22 @@ fun ClusterSetupScreen(
     val isReady = state.stage == ClusterStage.READY || state.stage == ClusterStage.INFERRING
 
     // Heartbeat-immune topology signature so scrolling 16+ models never recomposes on 1s telemetry pings
-    val rawOnlineCaps = state.nodes.filter { it.connectionState != NodeConnectionState.DISCONNECTED }.map { it.capability }
-    val topologySig = buildStableTopologySignature(rawOnlineCaps)
-    val stableOnlineCaps = remember(topologySig) { rawOnlineCaps }
+    val rawActiveCaps = state.nodes.filter { it.isActiveParticipant }.map { it.capability }
+    val topologySig = buildStableTopologySignature(rawActiveCaps)
+    val stableActiveCaps = remember(topologySig) { rawActiveCaps }
 
     val fitByPath = remember(state.availableModels, topologySig, state.settings.maxContextTokens) {
         state.availableModels.associate { m ->
-            m.filePath to ClusterModelCatalog.evaluateCompatibility(m, stableOnlineCaps, state.settings.maxContextTokens)
+            m.filePath to ClusterModelCatalog.evaluateCompatibility(m, stableActiveCaps, state.settings.maxContextTokens)
         }
     }
 
     val filteredModels = remember(state.availableModels, selectedFilter) {
         state.availableModels.filter { ClusterModelCatalog.matchesFilter(it, selectedFilter) }
     }
+
+    val activeCount = state.health.activeNodeCount.coerceAtLeast(1)
+    val connectedCount = state.health.connectedCount.coerceAtLeast(state.nodes.count { it.isOnline })
 
     Scaffold(
         containerColor = tokens.background,
@@ -125,12 +138,12 @@ fun ClusterSetupScreen(
                 title = {
                     Column {
                         Text(
-                            text = if (state.isLoopbackTestbed) "3-Node Loopback Testbed" else "Cluster Setup",
+                            text = if (state.isLoopbackTestbed) "Dynamic Multi-Phone Testbed" else "Cluster Setup",
                             style = MaterialTheme.typography.titleMedium,
                             color = tokens.textPrimary
                         )
                         Text(
-                            text = "${state.nodes.size}/3 Smartphones Connected • ${networkState.wifiBandLabel}",
+                            text = "$activeCount Active • $connectedCount Connected (Max ${state.clusterConfig.maxDevices}) • ${networkState.wifiBandLabel}",
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.pipelineCyan
                         )
@@ -174,7 +187,7 @@ fun ClusterSetupScreen(
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "Open Distributed AI Chat",
+                                text = "Open Distributed AI Chat ($activeCount Active)",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -198,7 +211,7 @@ fun ClusterSetupScreen(
                                 text = if (isDistributing) {
                                     "Streaming Shards & Verifying SHA-256…"
                                 } else {
-                                    "Distribute Model (${state.nodes.size} Device${if (state.nodes.size > 1) "s" else ""}) & Launch"
+                                    "Distribute Model ($activeCount Active Phone${if (activeCount == 1) "" else "s"}) & Launch"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
@@ -216,7 +229,15 @@ fun ClusterSetupScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Private Wireless Network Status Card (FR-01)
+            items(
+                items = state.alerts,
+                key = { "alert_${it.id}" },
+                contentType = { "alert_banner" }
+            ) { alert ->
+                AlertActionBanner(alert = alert, onActionClick = onHandleAlertAction)
+            }
+
+            // Private Wireless Network Status Card
             item(key = "net_status", contentType = "header_card") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
@@ -235,7 +256,7 @@ fun ClusterSetupScreen(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(Icons.Rounded.Wifi, contentDescription = null, tint = tokens.pipelineCyan, modifier = Modifier.size(18.dp))
                                 Text(
-                                    text = "Private Wireless Subnet",
+                                    text = "Private 5 GHz Wi-Fi Direct Subnet",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = tokens.textPrimary
                                 )
@@ -278,7 +299,31 @@ fun ClusterSetupScreen(
                 }
             }
 
-            // Step 1: QR & PIN Pairing Card (FR-03)
+            // Dynamic Cluster Counts & Sizing Recommendation Card
+            item(key = "dynamic_summary", contentType = "summary_card") {
+                ClusterDynamicSummaryCard(
+                    health = state.health,
+                    config = state.clusterConfig,
+                    recommendation = state.sizingRecommendation,
+                    onApplyRecommended = onApplyRecommended
+                )
+            }
+
+            // Dynamic Cluster Controls (Scan, Auto-Select, Max Devices 2..15+)
+            item(key = "scaling_controls", contentType = "controls_card") {
+                ClusterScalingControlsCard(
+                    config = state.clusterConfig,
+                    isDiscovering = networkState.isDiscovering,
+                    isLoopbackTestbed = state.isLoopbackTestbed,
+                    onScanDevices = onScanDevices,
+                    onAutoSelectChanged = onSetAutoSelect,
+                    onMaxDevicesChanged = onSetMaxDevices,
+                    onExpandCeiling = onExpandDeviceCeiling,
+                    onSpawnDemoPhone = onSpawnDemoPhone
+                )
+            }
+
+            // Step 1: QR & PIN Pairing Card
             state.pairingPayload?.let { payload ->
                 item(key = "qr_pairing", contentType = "qr_card") {
                     PairingQrCard(
@@ -288,10 +333,31 @@ fun ClusterSetupScreen(
                 }
             }
 
-            // Step 2: Connected Cluster Nodes & Capabilities (FR-04)
+            // Discovered Nearby Smartphones (not yet authenticated)
+            if (state.discoveredPeers.isNotEmpty()) {
+                item(key = "discovered_peers_label", contentType = "section_label") {
+                    Text(
+                        text = "DISCOVERED COMPATIBLE DEVICES (${state.discoveredPeers.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.pipelineCyan
+                    )
+                }
+                items(
+                    items = state.discoveredPeers,
+                    key = { "disc_${it.deviceId}" },
+                    contentType = { "discovered_peer_card" }
+                ) { peer ->
+                    DiscoveredPeerItemCard(
+                        peer = peer,
+                        onConnectClick = { onConnectDiscoveredPeer(peer.deviceId) }
+                    )
+                }
+            }
+
+            // Step 2: Registered Cluster Nodes & Capabilities
             item(key = "nodes_label", contentType = "section_label") {
                 Text(
-                    text = "CLUSTER NODES (${state.nodes.size} / 3 MAX)",
+                    text = "REGISTERED CLUSTER PHONES ($connectedCount CONNECTED • $activeCount ACTIVE / ${state.clusterConfig.maxDevices} MAX)",
                     style = MaterialTheme.typography.labelSmall,
                     color = tokens.textMuted
                 )
@@ -302,14 +368,26 @@ fun ClusterSetupScreen(
                 key = { "node_${it.nodeId}" },
                 contentType = { "node_card" }
             ) { node ->
-                SetupNodeCard(node = node)
+                DynamicClusterNodeCard(
+                    node = node,
+                    onViewDetails = { inspectedNodeId = node.nodeId },
+                    onToggleParticipation = {
+                        val nextMode = if (node.isIdleStandby) {
+                            NodeParticipationMode.ACTIVE
+                        } else {
+                            NodeParticipationMode.IDLE_STANDBY
+                        }
+                        onToggleParticipation(node.nodeId, nextMode)
+                    },
+                    onDisconnect = { onDisconnectDevice(node.nodeId) }
+                )
             }
 
             // Step 3: Active Model Summary + Workload Split Preview + Filter Bar
             item(key = "model_section_header", contentType = "model_header") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "AI MODEL CATALOG & AUTOMATIC WORKLOAD SPLIT (${state.availableModels.size} MODELS)",
+                        text = "AI MODEL CATALOG & DYNAMIC WORKLOAD SPLIT (${state.availableModels.size} MODELS)",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textMuted
                     )
@@ -428,7 +506,7 @@ fun ClusterSetupScreen(
                 }
             }
 
-            // Virtualized Model Cards — only visible items are composed while scrolling!
+            // Virtualized Model Cards
             items(
                 items = filteredModels,
                 key = { it.filePath },
@@ -436,7 +514,7 @@ fun ClusterSetupScreen(
             ) { model ->
                 val selected = model.filePath == state.selectedModel?.filePath
                 val fit = fitByPath[model.filePath]
-                    ?: ClusterModelCatalog.evaluateCompatibility(model, stableOnlineCaps, state.settings.maxContextTokens)
+                    ?: ClusterModelCatalog.evaluateCompatibility(model, stableActiveCaps, state.settings.maxContextTokens)
                 val dlKey = model.catalogId.ifBlank { "custom-${File(model.filePath).name.lowercase()}" }
                 val dlProg = state.downloads[dlKey]
                 ModelCatalogOptionCard(
@@ -467,93 +545,12 @@ fun ClusterSetupScreen(
             }
         )
     }
-}
 
-@Composable
-private fun SetupNodeCard(node: ClusterNodeState) {
-    val tokens = EdgeMeshThemeTokens.colors
-    val cap = node.capability
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-        border = BorderStroke(
-            1.dp,
-            if (node.shardVerifiedSha256) tokens.meshGreen.copy(alpha = 0.6f) else tokens.borderSubtle
-        ),
-        shape = RoundedCornerShape(14.dp)
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.Smartphone,
-                        contentDescription = null,
-                        tint = if (node.role == DeviceRole.PRIMARY) tokens.meshGreen else tokens.pipelineCyan,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Column {
-                        Text(
-                            text = node.deviceName,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = tokens.textPrimary
-                        )
-                        Text(
-                            text = "${if (node.role == DeviceRole.PRIMARY) "Primary Orchestrator" else "Supporting Worker"} • ${node.hostAddress}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.textMuted
-                        )
-                    }
-                }
-
-                if (node.shardVerifiedSha256) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Rounded.CheckCircle, contentDescription = "Verified", tint = tokens.meshGreen, modifier = Modifier.size(16.dp))
-                        Text("SHA-256 OK", style = MaterialTheme.typography.labelSmall, color = tokens.meshGreen)
-                    }
-                } else {
-                    Text(
-                        text = node.connectionState.name,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.pipelineCyan
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                MiniMetric(Icons.Rounded.Memory, "Free ${ShardPlanner.formatGb(cap.availableRamBytes)}")
-                MiniMetric(Icons.Rounded.Smartphone, "${"%.1f".format(cap.benchmarkGflops)} GF (S=${"%.1f".format(cap.capabilityScore)})")
-                MiniMetric(Icons.Rounded.BatteryStd, "${cap.batteryPercent}%")
-                MiniMetric(Icons.Rounded.Thermostat, "${"%.1f".format(cap.batteryTempCelsius)}°C")
-            }
-
-            if (node.connectionState == NodeConnectionState.RECEIVING_SHARD ||
-                node.connectionState == NodeConnectionState.VERIFYING_SHARD
-            ) {
-                LinearProgressIndicator(
-                    progress = { node.transferProgress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp),
-                    color = tokens.pipelineCyan,
-                    trackColor = tokens.surfaceElevated
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MiniMetric(icon: androidx.compose.ui.graphics.vector.ImageVector, text: String) {
-    val tokens = EdgeMeshThemeTokens.colors
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        Icon(icon, contentDescription = null, tint = tokens.textMuted, modifier = Modifier.size(13.dp))
-        Text(text = text, style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
+    val inspectedNode = inspectedNodeId?.let { id -> state.nodes.find { it.nodeId == id } }
+    if (inspectedNode != null) {
+        DeviceDetailsDialog(
+            node = inspectedNode,
+            onDismiss = { inspectedNodeId = null }
+        )
     }
 }
