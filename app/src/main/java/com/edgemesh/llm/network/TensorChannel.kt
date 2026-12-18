@@ -136,17 +136,28 @@ class TensorWorkerServer(
                 throw SecurityException("Rejected non-private tensor peer $peerIp")
             }
             socket.tcpNoDelay = true
+            socket.keepAlive = true
             socket.trafficClass = 0x10 // IPTOS_LOWDELAY
+            socket.soTimeout = 8000
             socket.startHandshake()
+            socket.soTimeout = 0
             val input = DataInputStream(BufferedInputStream(socket.inputStream, 32 * 1024))
             val output = DataOutputStream(BufferedOutputStream(socket.outputStream, 32 * 1024))
             while (!socket.isClosed) {
                 val req = TensorWireProtocol.readPacket(input)
-                val outPayload = onForwardRequest(req)
-                val resp = req.copy(
-                    msgType = TensorWireProtocol.MSG_FORWARD_RESP,
-                    payload = outPayload
-                )
+                val resp = try {
+                    val outPayload = onForwardRequest(req)
+                    req.copy(
+                        msgType = TensorWireProtocol.MSG_FORWARD_RESP,
+                        payload = outPayload
+                    )
+                } catch (e: Exception) {
+                    val errBytes = (e.message ?: "Forward failed").toByteArray(Charsets.UTF_8)
+                    req.copy(
+                        msgType = TensorWireProtocol.MSG_ERROR,
+                        payload = errBytes
+                    )
+                }
                 TensorWireProtocol.writePacket(output, resp)
             }
         } catch (_: Exception) {
@@ -224,15 +235,18 @@ class TensorHopClient(
 
             var lastErr: Exception? = null
             for (attempt in 0..1) {
+                var writeCompleted = false
                 try {
                     val t0 = System.nanoTime()
                     ensureConnected()
                     val out = checkNotNull(output)
                     val inp = checkNotNull(input)
                     TensorWireProtocol.writePacket(out, req)
+                    writeCompleted = true
                     val resp = TensorWireProtocol.readPacket(inp)
                     require(resp.msgType == TensorWireProtocol.MSG_FORWARD_RESP) {
-                        "Worker returned tensor error packet"
+                        val msg = if (resp.payload.isNotEmpty()) resp.payload.toString(Charsets.UTF_8) else "Worker returned tensor error packet"
+                        msg
                     }
                     val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
                     return@withLock HopResult(resp.payload, elapsedMs)
@@ -241,6 +255,7 @@ class TensorHopClient(
                 } catch (e: Exception) {
                     lastErr = e
                     closeInternal()
+                    if (writeCompleted) break // Avoid duplicating stateful KV-cache updates on retry
                 }
             }
             throw checkNotNull(lastErr)

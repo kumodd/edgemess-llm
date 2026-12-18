@@ -14,7 +14,7 @@ set(CMAKE_C_FLAGS_DEBUG "-O3 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_DEBUG "-O3 -DNDEBUG")
 
 if(${ANDROID_ABI} STREQUAL "arm64-v8a")
-    add_compile_options(-march=armv8.2-a+dotprod+fp16)
+    set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 endif()
 
 # Configure upstream llama.cpp as lean static Android NDK libraries

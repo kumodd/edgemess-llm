@@ -719,15 +719,30 @@ object CodeSyntaxHighlighter {
         "UPDATE", "DELETE", "CREATE", "TABLE", "LIMIT", "AND", "OR", "NOT", "NULL", "true", "false", "null"
     )
 
-    private val keywordColor = Color(0xFFC084FC)   // Violet
-    private val stringColor = Color(0xFF4ADE80)    // Emerald
-    private val commentColor = Color(0xFF64748B)   // Muted Slate
-    private val numberColor = Color(0xFFFB923C)    // Warm Orange
-    private val typeColor = Color(0xFF38BDF8)      // Cyan
-    private val funcColor = Color(0xFFFACC15)      // Soft Gold
-    private val defaultCodeColor = Color(0xFFE2E8F0)
+    private val darkKeywordColor = Color(0xFFC084FC)
+    private val darkStringColor = Color(0xFF4ADE80)
+    private val darkCommentColor = Color(0xFF8E8E8E)
+    private val darkNumberColor = Color(0xFFFB923C)
+    private val darkTypeColor = Color(0xFF60A5FA)
+    private val darkFuncColor = Color(0xFFFACC15)
+    private val darkDefaultCodeColor = Color(0xFFECECEC)
 
-    fun highlight(code: String, language: String): AnnotatedString = buildAnnotatedString {
+    private val lightKeywordColor = Color(0xFF7C3AED)
+    private val lightStringColor = Color(0xFF059669)
+    private val lightCommentColor = Color(0xFF6B7280)
+    private val lightNumberColor = Color(0xFFC2410C)
+    private val lightTypeColor = Color(0xFF0284C7)
+    private val lightFuncColor = Color(0xFFB45309)
+    private val lightDefaultCodeColor = Color(0xFF1F2937)
+
+    fun highlight(code: String, language: String, isDark: Boolean = true): AnnotatedString = buildAnnotatedString {
+        val keywordColor = if (isDark) darkKeywordColor else lightKeywordColor
+        val stringColor = if (isDark) darkStringColor else lightStringColor
+        val commentColor = if (isDark) darkCommentColor else lightCommentColor
+        val numberColor = if (isDark) darkNumberColor else lightNumberColor
+        val typeColor = if (isDark) darkTypeColor else lightTypeColor
+        val funcColor = if (isDark) darkFuncColor else lightFuncColor
+        val defaultCodeColor = if (isDark) darkDefaultCodeColor else lightDefaultCodeColor
         val lang = language.lowercase()
         val hashComments = lang in setOf("py", "python", "sh", "bash", "zsh", "yaml", "yml", "toml", "r", "ruby", "dockerfile")
         val sqlComments = lang == "sql"
@@ -937,14 +952,14 @@ fun InlineMarkdownText(
     modifier: Modifier = Modifier
 ) {
     val tokens = EdgeMeshThemeTokens.colors
-    val annotated = remember(raw, textColor) {
+    val annotated = remember(raw, textColor, tokens.isDark) {
         buildInlineMarkdown(
             text = raw,
             baseColor = textColor,
-            codeBg = Color(0xFF0B1324),
-            codeFg = tokens.pipelineCyan,
-            mathFg = Color(0xFFA5F3FC),
-            mathOpFg = tokens.meshGreen,
+            codeBg = tokens.surfaceElevated,
+            codeFg = tokens.textPrimary,
+            mathFg = tokens.textPrimary,
+            mathOpFg = tokens.textSecondary,
             linkFg = tokens.pipelineCyan
         )
     }
@@ -1131,30 +1146,33 @@ private fun CodeBlockCard(block: MarkdownMathParser.Block.CodeBlock) {
         }
     }
 
-    val highlighted = remember(block.code, block.language) {
-        CodeSyntaxHighlighter.highlight(block.code, block.language)
+    val highlighted = remember(block.code, block.language, tokens.isDark) {
+        CodeSyntaxHighlighter.highlight(block.code, block.language, isDark = tokens.isDark)
     }
 
+    val codeBodyBg = if (tokens.isDark) Color(0xFF0D0D0D) else Color(0xFFF9F9F9)
+    val codeHeaderBg = if (tokens.isDark) Color(0xFF2F2F2F) else Color(0xFFECECEC)
+
     Surface(
-        color = Color(0xFF070D19),
+        color = codeBodyBg,
         shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, tokens.borderStrong),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF0F182A))
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .background(codeHeaderBg)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = block.language.ifBlank { "code" }.lowercase(),
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = tokens.pipelineCyan
+                    fontFamily = FontFamily.SansSerif,
+                    color = tokens.textSecondary
                 )
                 Surface(
                     onClick = {
@@ -1213,14 +1231,14 @@ private fun LatexEquationCard(latex: String) {
         }
     }
 
-    val mathFg = Color(0xFFE0F2FE)
-    val opFg = tokens.meshGreen
+    val mathFg = tokens.textPrimary
+    val opFg = tokens.textSecondary
     val topFraction = remember(latex) { LatexMathFormatter.extractTopLevelFraction(latex) }
 
     Surface(
-        color = Color(0xFF0A1426),
+        color = tokens.surfaceChrome,
         shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, tokens.pipelineCyan.copy(alpha = 0.38f)),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1233,13 +1251,13 @@ private fun LatexEquationCard(latex: String) {
                     Icon(
                         imageVector = Icons.Rounded.Functions,
                         contentDescription = null,
-                        tint = tokens.pipelineCyan,
+                        tint = tokens.textSecondary,
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "LaTeX Equation",
+                        text = "Equation",
                         style = MaterialTheme.typography.labelSmall,
-                        color = tokens.pipelineCyan
+                        color = tokens.textSecondary
                     )
                 }
                 Surface(
@@ -1359,7 +1377,7 @@ private fun BulletListView(list: MarkdownMathParser.Block.BulletList, textColor:
                     }
                     Text(
                         text = bulletChar,
-                        color = tokens.meshGreen,
+                        color = tokens.textSecondary,
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.bodyMedium
                     )
@@ -1389,7 +1407,7 @@ private fun OrderedListView(list: MarkdownMathParser.Block.OrderedList, textColo
             ) {
                 Text(
                     text = "${item.number}.",
-                    color = tokens.pipelineCyan,
+                    color = tokens.textSecondary,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodyMedium
@@ -1412,6 +1430,7 @@ private fun BlockQuoteCard(quote: MarkdownMathParser.Block.BlockQuote, textColor
         "TIP" -> tokens.meshGreen
         "WARNING", "IMPORTANT" -> tokens.thermalAmber
         "CAUTION" -> tokens.faultRed
+        null -> tokens.borderStrong
         else -> tokens.pipelineCyan
     }
     val icon = when (quote.alertType) {
@@ -1421,7 +1440,7 @@ private fun BlockQuoteCard(quote: MarkdownMathParser.Block.BlockQuote, textColor
     }
 
     Surface(
-        color = accent.copy(alpha = 0.09f),
+        color = if (quote.alertType == null) tokens.surfaceElevated else accent.copy(alpha = 0.09f),
         shape = RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp, topStart = 4.dp, bottomStart = 4.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1461,9 +1480,9 @@ private fun BlockQuoteCard(quote: MarkdownMathParser.Block.BlockQuote, textColor
 private fun MarkdownTableCard(table: MarkdownMathParser.Block.Table, textColor: Color) {
     val tokens = EdgeMeshThemeTokens.colors
     Surface(
-        color = Color(0xFF0A1120),
+        color = tokens.surfaceChrome,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, tokens.borderStrong),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1473,7 +1492,7 @@ private fun MarkdownTableCard(table: MarkdownMathParser.Block.Table, textColor: 
             // Header row
             Row(
                 modifier = Modifier
-                    .background(Color(0xFF132038))
+                    .background(tokens.surfaceElevated)
                     .padding(vertical = 8.dp)
             ) {
                 table.headers.forEachIndexed { colIdx, header ->
@@ -1484,7 +1503,7 @@ private fun MarkdownTableCard(table: MarkdownMathParser.Block.Table, textColor: 
                     }
                     InlineMarkdownText(
                         raw = header,
-                        textColor = tokens.pipelineCyan,
+                        textColor = tokens.textPrimary,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                         textAlign = align,
                         modifier = Modifier
@@ -1493,11 +1512,11 @@ private fun MarkdownTableCard(table: MarkdownMathParser.Block.Table, textColor: 
                     )
                 }
             }
-            HorizontalDivider(color = tokens.borderStrong, thickness = 1.dp)
+            HorizontalDivider(color = tokens.borderSubtle, thickness = 1.dp)
 
             // Body rows
             table.rows.forEachIndexed { rowIdx, row ->
-                val rowBg = if (rowIdx % 2 == 1) Color(0xFF0E1729) else Color.Transparent
+                val rowBg = if (rowIdx % 2 == 1) tokens.surfaceCard else Color.Transparent
                 Row(
                     modifier = Modifier
                         .background(rowBg)

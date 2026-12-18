@@ -1,6 +1,7 @@
 # Keep JNI native bridge & Kotlin model contracts
 -keep class com.edgemesh.llm.inference.NativeInferenceBridge { *; }
 -keep class com.edgemesh.llm.inference.NativeInferenceBridge$* { *; }
+-keep class * implements com.edgemesh.llm.inference.NativeInferenceBridge$LlamaStreamCallback { *; }
 -keep class com.edgemesh.llm.model.** { *; }
 
 # Preserve @Serializable classes and generated kotlinx-serialization metadata

@@ -23,18 +23,46 @@ struct LlamaGenerationStats {
     double ttftMs = 0.0;
 };
 
+struct LlamaLoadConfig {
+    std::string modelPath;
+    int32_t nCtx = 2048;
+    int32_t nThreads = 4;
+    std::vector<std::string> rpcEndpoints;
+    int32_t remoteLayerCount = 0;
+    std::vector<float> tensorSplit;
+    bool useQ8KvCache = true;
+    bool lowRamMode = false;
+};
+
 class LlamaRuntimeManager {
 public:
     static LlamaRuntimeManager& instance();
 
     bool loadModel(const std::string& modelPath, int32_t nCtx, int32_t nThreads);
+    bool loadModelDistributed(const LlamaLoadConfig& config);
     void unloadModel();
     bool isModelLoaded() const;
     std::string loadedModelPath() const;
+    std::string lastError() const;
 
     void resetConversation();
     void shrinkContext(int32_t keepRecentTokens);
     void requestAbort();
+    void setThermalCooldownMs(int64_t cooldownMs);
+    bool hasAnyRpcFailed() const;
+
+    // Worker-side ggml-rpc server lifecycle (bound to 127.0.0.1 and wrapped in mTLS 1.3 tunnel)
+    int64_t startRpcWorkerServer(
+        const std::string& bindHost,
+        int32_t port,
+        const std::string& cacheDir,
+        int32_t nThreads,
+        uint64_t memLimitBytes,
+        int32_t* outBoundPort
+    );
+    void stopRpcWorkerServer(int64_t serverHandle);
+
+    static uint64_t getProcessRssBytes();
 
     // Callback receives (utf8Piece, generatedTokenCount, currentKvUsedTokens) and returns false to stop early.
     LlamaGenerationStats generateChatStream(
@@ -48,16 +76,22 @@ public:
 private:
     LlamaRuntimeManager() = default;
 
+    void ensureBackendInitializedLocked();
+    void cleanupActiveRpcServersLocked();
+
     mutable std::mutex mutex_;
     bool backendInitialized_ = false;
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
     std::string loadedPath_;
+    std::string lastError_;
+    std::vector<std::string> activeRpcEndpoints_;
     int32_t nCtx_ = 2048;
     int32_t nThreads_ = 4;
     bool isQwen3Family_ = false;
     std::vector<int32_t> cachedTokens_;
     std::atomic<bool> abortRequested_{false};
+    std::atomic<int64_t> thermalCooldownMs_{0};
 };
 
 }  // namespace edgemesh

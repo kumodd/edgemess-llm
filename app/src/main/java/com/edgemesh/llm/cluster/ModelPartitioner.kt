@@ -63,18 +63,16 @@ class ModelPartitioner(private val context: Context) {
     }
 
     /**
-     * Locates the best real trained `.gguf` neural weight file (> 20 MB) on Primary so that
-     * switching across catalog topologies still executes genuine `llama.cpp` token generation.
+     * Locates the exact real trained `.gguf` neural weight file (> 20 MB) for [preferredModel]
+     * without silently substituting an unrelated model.
      */
     fun resolveRealLlamaBackbonePath(preferredModel: GgufModelMetadata): String? {
+        if (preferredModel.isDemoSynthetic) return null
         val preferredFile = File(preferredModel.filePath)
-        if (!preferredModel.isDemoSynthetic && preferredFile.exists() && preferredFile.length() > 20_000_000L) {
+        if (preferredFile.exists() && preferredFile.length() > ClusterModelCatalog.REAL_WEIGHTS_MIN_BYTES) {
             return preferredFile.absolutePath
         }
-        val realWeightFile = modelsDir.listFiles { f ->
-            f.isFile && f.name.endsWith(".gguf", ignoreCase = true) && f.length() > 20_000_000L
-        }?.maxByOrNull { it.length() }
-        return realWeightFile?.absolutePath
+        return null
     }
 
     suspend fun importLocalGguf(uri: Uri): Result<GgufModelMetadata> = withContext(Dispatchers.IO) {
@@ -170,7 +168,7 @@ class ModelPartitioner(private val context: Context) {
         assignments.map { a ->
             val safeStart = a.fileStartOffset.coerceIn(0L, (fileLen - 1024L).coerceAtLeast(0L))
             val maxAvail = (fileLen - safeStart).coerceAtLeast(0L)
-            val streamBytes = minOf(a.transferBytes, maxAvail, 4L * 1024L * 1024L)
+            val streamBytes = minOf(a.transferBytes, maxAvail)
             val sha = ModelTransferChannel.computeRangeSha256(
                 file = modelFile,
                 startOffset = safeStart,
@@ -201,7 +199,7 @@ class ModelPartitioner(private val context: Context) {
                         val toRead = minOf(buf.size.toLong(), remaining).toInt()
                         val read = raf.read(buf, 0, toRead)
                         if (read <= 0) break
-                        fos.write(buf, 0, toRead)
+                        fos.write(buf, 0, read)
                         remaining -= read
                     }
                     fos.fd.sync()

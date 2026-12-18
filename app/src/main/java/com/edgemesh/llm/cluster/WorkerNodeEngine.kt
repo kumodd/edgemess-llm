@@ -18,6 +18,7 @@ import com.edgemesh.llm.network.ControlMessage
 import com.edgemesh.llm.network.ModelTransferChannel
 import com.edgemesh.llm.network.NetworkInterfaceBinder
 import com.edgemesh.llm.network.TensorWorkerServer
+import com.edgemesh.llm.network.TlsRpcTunnel
 import com.edgemesh.llm.network.WifiDirectClusterManager
 import com.edgemesh.llm.security.EphemeralTlsIdentity
 import com.edgemesh.llm.security.PairingPayload
@@ -71,6 +72,7 @@ class WorkerNodeEngine(
         val isSessionActive: Boolean = false,
         val isAutoReconnecting: Boolean = false,
         val reconnectAttempt: Int = 0,
+        val maxReconnectAttempts: Int = MAX_RECONNECT_ATTEMPTS,
         val clusterId: String = "",
         val primaryHost: String = "",
         val assignedModelName: String = "",
@@ -82,6 +84,13 @@ class WorkerNodeEngine(
         val kvMaxTokens: Int = 4096,
         val tokensProcessed: Long = 0L,
         val lastForwardMs: Double = 0.0,
+        val isGenerating: Boolean = false,
+        val inferencePhase: String = "",
+        val currentTurnTokens: Int = 0,
+        val clusterTps: Double = 0.0,
+        val rpcBytesTransferred: Long = 0L,
+        val activeRpcStreams: Int = 0,
+        val workerRssBytes: Long = 0L,
         val capability: DeviceCapability? = null,
         val telemetry: NodeTelemetrySnapshot? = null,
         val tlsCipherSuite: String = "TLS_AES_256_GCM_SHA384",
@@ -107,10 +116,14 @@ class WorkerNodeEngine(
     private var tlsIdentity: EphemeralTlsIdentity? = null
     private var tensorServer: TensorWorkerServer? = null
     private var transferServer: ModelTransferChannel.ShardReceiverServer? = null
+    private var rpcTlsIngress: TlsRpcTunnel.WorkerRpcTlsIngress? = null
+
+    @Volatile
     private var controlSocket: SSLSocket? = null
     private var controlOut: DataOutputStream? = null
     private var supervisorJob: Job? = null
     private var networkCallbackRegistered: Boolean = false
+    private val shardMutex = Mutex()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -127,10 +140,25 @@ class WorkerNodeEngine(
     private var nativeHandle: Long = -1L
 
     @Volatile
+    private var rpcServerHandle: Long = -1L
+
+    @Volatile
+    private var localRpcServerPort: Int = 0
+
+    @Volatile
     private var pendingPlan: ControlMessage.ShardPlanAssign? = null
 
     @Volatile
     private var memoryPressureTrimmed: Boolean = false
+
+    @Volatile
+    private var rpcKvCachedTokens: Int = 0
+
+    @Volatile
+    private var rpcKvMaxTokens: Int = 4096
+
+    @Volatile
+    private var primaryGenerating: Boolean = false
 
     private val tokensProcessedCounter = AtomicLong(0L)
 
@@ -146,7 +174,7 @@ class WorkerNodeEngine(
         val restoredIdentity = if (ws.privateKeyBase64.isNotBlank() && ws.certificateBase64.isNotBlank()) {
             runCatching {
                 EphemeralTlsIdentity.restore(this.nodeId, ws.privateKeyBase64, ws.certificateBase64)
-            }.getOrNull()
+            }.getOrNull()?.takeUnless { it.isExpiringSoon() }
         } else null
 
         connectToPrimary(
@@ -271,21 +299,58 @@ class WorkerNodeEngine(
             }
 
             var attempt = 0
+            var lastTriedHost = payload.primaryHost
+            val p2pWatchJob = wifiManager?.let { wm ->
+                launch {
+                    wm.networkState.collect { net ->
+                        if (net.isGroupFormed && !net.isGroupOwner && net.groupOwnerIp.isNotBlank() && controlSocket == null) {
+                            reconnectWakeSignal.trySend(Unit)
+                        }
+                    }
+                }
+            }
+            try {
             while (isActive && autoReconnectEnabled) {
                 while (reconnectWakeSignal.tryReceive().isSuccess) { /* clear stale wake */ }
                 try {
+                    if (!preferLoopback &&
+                        payload.wifiDirectSsid.isNotBlank() &&
+                        payload.wifiDirectPassphrase.isNotBlank() &&
+                        (attempt == 0 || attempt == 1 || attempt % 4 == 0)
+                    ) {
+                        val onTargetP2pGroup = wifiManager?.networkState?.value?.let { st ->
+                            st.isGroupFormed && st.groupSsid.equals(payload.wifiDirectSsid, ignoreCase = true)
+                        } == true
+                        val hasP2pIp = NetworkInterfaceBinder.findP2pLocalAddress() != null
+                        val localLanIsLoopback = NetworkInterfaceBinder.selectPrivateBindAddress(false).isLoopback
+                        if ((!onTargetP2pGroup || !hasP2pIp) &&
+                            (localLanIsLoopback || payload.primaryHost.startsWith("192.168.49.") || attempt >= 1)
+                        ) {
+                            _state.update {
+                                it.copy(statusMessage = "Joining Wi-Fi Direct group ${payload.wifiDirectSsid}…")
+                            }
+                            wifiManager?.joinPrimaryPrivateGroup(payload.wifiDirectSsid, payload.wifiDirectPassphrase)
+                            withTimeoutOrNull(4500L) {
+                                reconnectWakeSignal.receive()
+                            }
+                        }
+                    }
+
                     val currentHost = resolveBestPrimaryHost(payload, attempt)
+                    lastTriedHost = currentHost
                     if (!NetworkInterfaceBinder.isPrivateOrLoopbackHost(currentHost)) {
                         throw SecurityException("Rejected non-private Primary host $currentHost")
                     }
 
                     val shardDir = File(appContext.filesDir, "worker_shards/${this@WorkerNodeEngine.nodeId}").apply { mkdirs() }
+                    val availRamForRpc = cachedCapability?.availableRamBytes ?: 3_000_000_000L
 
-                    // Bind Port B & Port C on 0.0.0.0 (with strict RFC1918 + mTLS peer-cert check) so any private subnet routes cleanly
-                    ensureWorkerDataServersRunning(identity, listenAddr, shardDir)
+                    // Bind Port B, Port C & encrypted ggml-rpc tunnel on 0.0.0.0 (with RFC1918 + mTLS peer-cert check)
+                    ensureWorkerDataServersRunning(identity, listenAddr, shardDir, availRamForRpc)
 
                     val tPort = checkNotNull(tensorServer).boundPort
                     val mPort = checkNotNull(transferServer).boundPort
+                    val rPort = rpcTlsIngress?.boundPort ?: 0
 
                     if (attempt > 0) {
                         _state.update {
@@ -293,7 +358,7 @@ class WorkerNodeEngine(
                                 isAutoReconnecting = true,
                                 reconnectAttempt = attempt,
                                 primaryHost = currentHost,
-                                statusMessage = "Reconnecting to ${payload.clusterId} ($currentHost)… [attempt #$attempt]"
+                                statusMessage = "Reconnecting to ${payload.clusterId} ($currentHost)… [attempt $attempt/$MAX_RECONNECT_ATTEMPTS]"
                             )
                         }
                     }
@@ -344,7 +409,8 @@ class WorkerNodeEngine(
                             workerCertFingerprint = identity.fingerprintSha256,
                             workerHost = routedLocalIp,
                             workerTensorPort = tPort,
-                            workerTransferPort = mPort
+                            workerTransferPort = mPort,
+                            workerRpcTlsPort = rPort
                         )
                     )
 
@@ -437,7 +503,8 @@ class WorkerNodeEngine(
                     }
                     break
                 } catch (e: Exception) {
-                    Log.w("EdgeMeshWorker", "Transient connection interruption (will auto-reconnect): ${e.message}")
+                    Log.w("EdgeMeshWorker", "Transient connection interruption (attempt ${attempt + 1}/$MAX_RECONNECT_ATTEMPTS): ${e.message}")
+                    rpcTlsIngress?.closeActiveClients()
                     runCatching { controlSocket?.close() }
                     controlSocket = null
                     controlOut = null
@@ -445,6 +512,23 @@ class WorkerNodeEngine(
                     if (!autoReconnectEnabled || !isActive) break
 
                     attempt++
+                    if (attempt >= MAX_RECONNECT_ATTEMPTS) {
+                        Log.e("EdgeMeshWorker", "Reached max reconnect attempts ($MAX_RECONNECT_ATTEMPTS); stopping")
+                        autoReconnectEnabled = false
+                        sessionStore?.clearActiveSession()
+                        _state.update {
+                            it.copy(
+                                connectionState = NodeConnectionState.DISCONNECTED,
+                                isSessionActive = false,
+                                isAutoReconnecting = false,
+                                reconnectAttempt = attempt,
+                                statusMessage = "Connection stopped after $MAX_RECONNECT_ATTEMPTS attempts",
+                                errorMessage = "Could not connect to ${payload.clusterId} ($lastTriedHost) after $MAX_RECONNECT_ATTEMPTS retries: ${e.message ?: "network unreachable"}. Verify both phones have Wi-Fi enabled and re-scan the Primary QR code."
+                            )
+                        }
+                        break
+                    }
+
                     wifiManager?.startPeerDiscovery()
                     val backoffMs = when {
                         attempt <= 2 -> 1000L
@@ -456,29 +540,45 @@ class WorkerNodeEngine(
                             isSessionActive = true,
                             isAutoReconnecting = true,
                             reconnectAttempt = attempt,
-                            statusMessage = "Connection interrupted — auto-reconnecting in ${backoffMs / 1000.0}s…"
+                            statusMessage = "Connection interrupted — retrying ($attempt/$MAX_RECONNECT_ATTEMPTS) in ${backoffMs / 1000.0}s…"
                         )
                     }
                     withTimeoutOrNull(backoffMs) {
                         reconnectWakeSignal.receive()
                     }
                 } finally {
+                    rpcTlsIngress?.closeActiveClients()
                     runCatching { controlSocket?.close() }
                     controlSocket = null
                     controlOut = null
                 }
             }
+            } finally {
+                p2pWatchJob?.cancel()
+            }
         }
     }
 
     private fun resolveBestPrimaryHost(payload: PairingPayload, attempt: Int): String {
+        val net = wifiManager?.networkState?.value
+        val hasLoopbackOnly = NetworkInterfaceBinder.selectPrivateBindAddress(false).isLoopback
+        if (net != null && net.isGroupFormed && !net.isGroupOwner && net.groupOwnerIp.isNotBlank()) {
+            if (payload.primaryHost.startsWith("192.168.49.") || attempt >= 1 || hasLoopbackOnly) {
+                return net.groupOwnerIp
+            }
+        }
+        if (NetworkInterfaceBinder.findP2pLocalAddress() != null && payload.wifiDirectHost.isNotBlank()) {
+            if (payload.primaryHost.startsWith("192.168.49.") || attempt >= 1) {
+                return payload.wifiDirectHost
+            }
+        }
         if (attempt >= 2) {
             val nsdMatch = wifiManager?.discoveredPeers?.value?.firstOrNull { peer ->
                 peer.source == WifiDirectClusterManager.PeerSource.LOCAL_NSD &&
                     peer.displayName.equals("EdgeMesh-${payload.clusterId}", ignoreCase = true)
             }
             if (!nsdMatch?.address.isNullOrBlank()) {
-                return nsdMatch!!.address
+                return nsdMatch.address
             }
         }
         return payload.primaryHost
@@ -508,8 +608,11 @@ class WorkerNodeEngine(
     private fun ensureWorkerDataServersRunning(
         identity: EphemeralTlsIdentity,
         bindAddress: java.net.InetAddress,
-        shardDir: File
+        shardDir: File,
+        availableRamBytes: Long = 3_000_000_000L
     ) {
+        ensureRpcWorkerRunning(identity, bindAddress, availableRamBytes)
+
         if (tensorServer == null) {
             val tServer = TensorWorkerServer(
                 tlsIdentity = identity,
@@ -567,13 +670,123 @@ class WorkerNodeEngine(
         }
     }
 
+    private fun ensureRpcWorkerRunning(
+        identity: EphemeralTlsIdentity,
+        bindAddress: java.net.InetAddress,
+        availableRamBytes: Long
+    ) {
+        if (!NativeInferenceBridge.isNativeLoaded) return
+        if (rpcServerHandle <= 0L) {
+            val cacheDir = File(appContext.filesDir, "worker_rpc_cache/${this@WorkerNodeEngine.nodeId}").apply { mkdirs() }
+            val nThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val safeLimit = ShardPlanner.safePhysicalRamBudgetBytes(
+                role = DeviceRole.WORKER,
+                availableRamBytes = availableRamBytes
+            ).coerceAtLeast(256_000_000L)
+            val (handle, boundPort) = NativeInferenceBridge.startRpcWorkerServer(
+                bindHost = "127.0.0.1",
+                port = 0,
+                cacheDir = cacheDir.absolutePath,
+                nThreads = nThreads,
+                memLimitBytes = safeLimit
+            )
+            if (handle > 0L && boundPort > 0) {
+                rpcServerHandle = handle
+                localRpcServerPort = boundPort
+                val ingress = TlsRpcTunnel.WorkerRpcTlsIngress(
+                    tlsIdentity = identity,
+                    bindAddress = bindAddress,
+                    localRpcPort = boundPort
+                )
+                ingress.start(scope)
+                rpcTlsIngress = ingress
+            }
+        } else if (rpcTlsIngress == null && localRpcServerPort > 0) {
+            val ingress = TlsRpcTunnel.WorkerRpcTlsIngress(
+                tlsIdentity = identity,
+                bindAddress = bindAddress,
+                localRpcPort = localRpcServerPort
+            )
+            ingress.start(scope)
+            rpcTlsIngress = ingress
+        }
+    }
+
+    private fun stopRpcWorker() {
+        rpcTlsIngress?.stop()
+        rpcTlsIngress = null
+        val h = rpcServerHandle
+        rpcServerHandle = -1L
+        localRpcServerPort = 0
+        if (h > 0L) {
+            NativeInferenceBridge.stopRpcWorkerServer(h)
+        }
+    }
+
     private suspend fun handleControlMessage(msg: ControlMessage, shardDir: File) {
         when (msg) {
             is ControlMessage.ShardPlanAssign -> {
                 pendingPlan = msg
                 val a = msg.assignment
+
+                // Real distributed ggml-rpc mode (weights streamed/cached directly via mTLS 1.3 RPC tunnel)
+                if (a.transferBytes == 0L) {
+                    val id = tlsIdentity
+                    val listenAddr = if (preferLoopback) InetAddress.getByName("127.0.0.1") else InetAddress.getByName("0.0.0.0")
+                    if (id != null && (rpcServerHandle <= 0L || rpcTlsIngress == null)) {
+                        ensureRpcWorkerRunning(id, listenAddr, _state.value.capability?.availableRamBytes ?: 3_000_000_000L)
+                    }
+                    // Evict any wedged half-open client blocking rpc_server_accept_loop before Primary connects
+                    rpcTlsIngress?.closeActiveClients()
+                    rpcTlsIngress?.resetTransferStats()
+                    rpcKvCachedTokens = 0
+                    rpcKvMaxTokens = a.maxContextTokens
+                    primaryGenerating = false
+                    val currentRpcTlsPort = rpcTlsIngress?.boundPort ?: 0
+                    val readyOk = !NativeInferenceBridge.isNativeLoaded || (rpcServerHandle > 0L && currentRpcTlsPort > 0)
+                    val rssBytes = NativeInferenceBridge.getProcessRssBytes()
+                    sendControl(
+                        ControlMessage.ShardVerifiedAck(
+                            nodeId = this.nodeId,
+                            startLayer = a.startLayer,
+                            endLayer = a.endLayer,
+                            verified = readyOk,
+                            actualSha256 = "ggml-rpc",
+                            mmapBytes = rssBytes,
+                            errorMessage = if (readyOk) "" else "Worker ggml-rpc server unavailable",
+                            alreadyCachedOnWorker = true,
+                            planEpoch = msg.planEpoch,
+                            workerRpcTlsPort = currentRpcTlsPort
+                        )
+                    )
+                    _state.update {
+                        it.copy(
+                            connectionState = if (readyOk) NodeConnectionState.READY else NodeConnectionState.FAILED,
+                            isAutoReconnecting = false,
+                            isGenerating = false,
+                            inferencePhase = "IDLE",
+                            currentTurnTokens = 0,
+                            assignedModelName = msg.modelName,
+                            assignment = a,
+                            transferProgress = if (readyOk) 1f else 0f,
+                            mmapBytes = rssBytes,
+                            workerRssBytes = rssBytes,
+                            rpcBytesTransferred = 0L,
+                            kvCachedTokens = 0,
+                            kvMaxTokens = a.maxContextTokens,
+                            statusMessage = if (readyOk) {
+                                "Ready — ${a.layerLabel} hosted via encrypted ggml-rpc"
+                            } else {
+                                "Failed to initialize ggml-rpc worker engine"
+                            }
+                        )
+                    }
+                    return
+                }
+
                 val safeNode = a.nodeId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-                val cachedShardFile = File(shardDir, "${safeNode}_L${a.startLayer}_L${a.endLayer}.shard")
+                val shaTag = a.expectedSha256.take(8).ifBlank { "raw" }
+                val cachedShardFile = File(shardDir, "${safeNode}_L${a.startLayer}_L${a.endLayer}_$shaTag.shard")
 
                 // Fast-path #1 (<1 ms): exact verified shard is ALREADY memory-mapped in RAM!
                 val currentHandle = nativeHandle
@@ -595,7 +808,8 @@ class WorkerNodeEngine(
                             actualSha256 = curState.verifiedSha256,
                             mmapBytes = mmapBytes,
                             errorMessage = "",
-                            alreadyCachedOnWorker = true
+                            alreadyCachedOnWorker = true,
+                            planEpoch = msg.planEpoch
                         )
                     )
                     _state.update {
@@ -650,28 +864,102 @@ class WorkerNodeEngine(
                         actualSha256 = "",
                         mmapBytes = 0L,
                         errorMessage = "CACHE_MISS",
-                        alreadyCachedOnWorker = false
+                        alreadyCachedOnWorker = false,
+                        planEpoch = msg.planEpoch
                     )
                 )
             }
 
+            is ControlMessage.InferenceStatusSync -> {
+                primaryGenerating = msg.isGenerating
+                if (msg.kvCachedTokens >= 0) rpcKvCachedTokens = msg.kvCachedTokens
+                if (msg.kvMaxTokens > 0) rpcKvMaxTokens = msg.kvMaxTokens
+                if (nativeHandle <= 0L && msg.totalTokensProcessed > tokensProcessedCounter.get()) {
+                    tokensProcessedCounter.set(msg.totalTokensProcessed)
+                }
+                val rpcBytes = rpcTlsIngress?.totalBytesTransferred ?: 0L
+                val rpcConns = rpcTlsIngress?.activeConnections ?: 0
+                val rss = NativeInferenceBridge.getProcessRssBytes()
+
+                _state.update { cur ->
+                    val layerText = cur.assignment?.layerLabel ?: "Assigned Layers"
+                    val nextConn = when {
+                        msg.isGenerating -> NodeConnectionState.PROCESSING
+                        cur.assignment != null -> NodeConnectionState.READY
+                        else -> cur.connectionState
+                    }
+                    val nextStatus = when {
+                        msg.isGenerating && msg.phase == "PREFILL" ->
+                            "Prefilling prompt across $layerText…"
+                        msg.isGenerating ->
+                            "Generating on $layerText · ${msg.turnTokensGenerated} tok · ${"%.1f".format(msg.currentTps)} tok/s"
+                        else ->
+                            "Ready — $layerText (${msg.turnTokensGenerated} tok · ${"%.1f".format(msg.currentTps)} tok/s)"
+                    }
+                    cur.copy(
+                        connectionState = nextConn,
+                        isAutoReconnecting = false,
+                        isGenerating = msg.isGenerating,
+                        inferencePhase = msg.phase,
+                        assignedModelName = msg.modelName.ifBlank { cur.assignedModelName },
+                        currentTurnTokens = msg.turnTokensGenerated,
+                        tokensProcessed = if (nativeHandle <= 0L) msg.totalTokensProcessed else cur.tokensProcessed,
+                        clusterTps = msg.currentTps,
+                        lastForwardMs = msg.avgStepMs,
+                        kvCachedTokens = if (msg.kvCachedTokens >= 0) msg.kvCachedTokens else cur.kvCachedTokens,
+                        kvMaxTokens = if (msg.kvMaxTokens > 0) msg.kvMaxTokens else cur.kvMaxTokens,
+                        rpcBytesTransferred = rpcBytes,
+                        activeRpcStreams = rpcConns,
+                        workerRssBytes = rss,
+                        statusMessage = nextStatus
+                    )
+                }
+            }
+
             is ControlMessage.HeartbeatPing -> {
-                val snap = profiler.sampleLiveTelemetry(
+                if (msg.kvCachedTokens >= 0) rpcKvCachedTokens = msg.kvCachedTokens
+                if (msg.kvMaxTokens > 0) rpcKvMaxTokens = msg.kvMaxTokens
+                val hasAssignedLayers = _state.value.assignment != null
+                primaryGenerating = msg.isGenerating && hasAssignedLayers
+
+                val rpcBytes = rpcTlsIngress?.totalBytesTransferred ?: 0L
+                val rpcConns = rpcTlsIngress?.activeConnections ?: 0
+                val rpcActive = rpcTlsIngress?.hasRecentActivity(2000L) == true
+                val rss = NativeInferenceBridge.getProcessRssBytes()
+                val generatingNow = hasAssignedLayers &&
+                    (msg.isGenerating || primaryGenerating || (rpcActive && _state.value.isGenerating))
+
+                val rawSnap = profiler.sampleLiveTelemetry(
                     nodeId = this.nodeId,
                     nativeHandle = nativeHandle,
                     rttLatencyMs = 0.0,
                     tokensProcessed = tokensProcessedCounter.get(),
                     memoryPressureTrimmed = memoryPressureTrimmed
                 )
-                _state.update {
-                    it.copy(
+                val effectiveKvUsed = if (nativeHandle > 0L) rawSnap.kvCachedTokens else rpcKvCachedTokens
+                val effectiveKvMax = if (nativeHandle > 0L) rawSnap.kvMaxTokens else rpcKvMaxTokens
+                val snap = rawSnap.copy(
+                    kvCachedTokens = effectiveKvUsed,
+                    kvMaxTokens = effectiveKvMax
+                )
+
+                _state.update { cur ->
+                    val nextConn = when {
+                        generatingNow -> NodeConnectionState.PROCESSING
+                        cur.connectionState == NodeConnectionState.PROCESSING && cur.assignment != null -> NodeConnectionState.READY
+                        cur.assignment == null && cur.connectionState == NodeConnectionState.PROCESSING -> NodeConnectionState.AUTHENTICATED
+                        else -> cur.connectionState
+                    }
+                    cur.copy(
                         telemetry = snap,
                         isAutoReconnecting = false,
-                        kvCachedTokens = snap.kvCachedTokens,
-                        kvMaxTokens = snap.kvMaxTokens,
-                        connectionState = if (it.connectionState == NodeConnectionState.PROCESSING) {
-                            NodeConnectionState.READY
-                        } else it.connectionState
+                        isGenerating = generatingNow,
+                        kvCachedTokens = effectiveKvUsed,
+                        kvMaxTokens = effectiveKvMax,
+                        rpcBytesTransferred = rpcBytes,
+                        activeRpcStreams = rpcConns,
+                        workerRssBytes = rss,
+                        connectionState = nextConn
                     )
                 }
                 sendControl(
@@ -696,25 +984,69 @@ class WorkerNodeEngine(
                     }
                     val tel = NativeInferenceBridge.getShardTelemetry(h)
                     _state.update { it.copy(kvCachedTokens = tel.kvCachedTokens, kvMaxTokens = tel.kvMaxTokens) }
+                } else {
+                    when (msg.action) {
+                        ControlMessage.KvAction.RESET -> {
+                            rpcKvCachedTokens = 0
+                            _state.update { it.copy(kvCachedTokens = 0, currentTurnTokens = 0) }
+                        }
+                        ControlMessage.KvAction.SHRINK -> {
+                            rpcKvMaxTokens = msg.newMaxTokens
+                            _state.update { it.copy(kvMaxTokens = msg.newMaxTokens) }
+                        }
+                        ControlMessage.KvAction.EVICT_HALF -> {
+                            val reduced = (rpcKvMaxTokens / 2).coerceAtLeast(256)
+                            rpcKvMaxTokens = reduced
+                            _state.update { it.copy(kvMaxTokens = reduced) }
+                        }
+                    }
                 }
             }
 
             is ControlMessage.ClusterNotice -> {
                 when (msg.code) {
                     "SHUTDOWN", "DISCONNECT_BY_PRIMARY" -> {
-                        _state.update { it.copy(statusMessage = msg.detail) }
+                        primaryGenerating = false
+                        _state.update { it.copy(isGenerating = false, inferencePhase = "", statusMessage = msg.detail) }
                         disconnect(clearSavedSession = true)
                     }
                     "SET_IDLE" -> {
                         val old = nativeHandle
                         nativeHandle = -1L
                         if (old > 0L) NativeInferenceBridge.unloadShard(old)
+                        stopRpcWorker()
+                        primaryGenerating = false
+                        rpcKvCachedTokens = 0
                         _state.update {
                             it.copy(
                                 connectionState = NodeConnectionState.AUTHENTICATED,
+                                isGenerating = false,
+                                inferencePhase = "",
+                                assignedModelName = "",
                                 assignment = null,
+                                currentTurnTokens = 0,
+                                clusterTps = 0.0,
+                                lastForwardMs = 0.0,
                                 mmapBytes = 0L,
+                                rpcBytesTransferred = 0L,
+                                activeRpcStreams = 0,
                                 statusMessage = msg.detail.ifBlank { "Connected — Idle Standby (0 layers assigned)" }
+                            )
+                        }
+                    }
+                    "DISTRIBUTION_ABORTED" -> {
+                        val old = nativeHandle
+                        nativeHandle = -1L
+                        if (old > 0L) NativeInferenceBridge.unloadShard(old)
+                        primaryGenerating = false
+                        _state.update {
+                            it.copy(
+                                connectionState = NodeConnectionState.AUTHENTICATED,
+                                isGenerating = false,
+                                inferencePhase = "",
+                                assignment = null,
+                                transferProgress = 0f,
+                                statusMessage = msg.detail.ifBlank { "Distribution cancelled — ready for another model" }
                             )
                         }
                     }
@@ -734,7 +1066,7 @@ class WorkerNodeEngine(
         endLayer: Int,
         sha256: String,
         alreadyCached: Boolean
-    ) {
+    ) = shardMutex.withLock {
         _state.update {
             it.copy(
                 connectionState = NodeConnectionState.VERIFYING_SHARD,
@@ -774,7 +1106,8 @@ class WorkerNodeEngine(
                 actualSha256 = sha256,
                 mmapBytes = mmapBytes,
                 errorMessage = if (loaded) "" else "POSIX mmap failed on worker",
-                alreadyCachedOnWorker = alreadyCached
+                alreadyCachedOnWorker = alreadyCached,
+                planEpoch = plan?.planEpoch ?: 0L
             )
         )
 
@@ -818,12 +1151,16 @@ class WorkerNodeEngine(
     }
 
     fun disconnect(clearSavedSession: Boolean = true) {
+        primaryGenerating = false
+        rpcKvCachedTokens = 0
         stopSupervisorInternal(clearSession = clearSavedSession)
         _state.update {
             it.copy(
                 connectionState = NodeConnectionState.DISCONNECTED,
                 isSessionActive = false,
                 isAutoReconnecting = false,
+                isGenerating = false,
+                inferencePhase = "",
                 statusMessage = "Disconnected"
             )
         }
@@ -848,6 +1185,7 @@ class WorkerNodeEngine(
             tensorServer = null
             transferServer?.stop()
             transferServer = null
+            stopRpcWorker()
         }
     }
 
@@ -858,9 +1196,14 @@ class WorkerNodeEngine(
         tensorServer = null
         transferServer?.stop()
         transferServer = null
+        stopRpcWorker()
         val h = nativeHandle
         nativeHandle = -1L
         if (h > 0L) NativeInferenceBridge.unloadShard(h)
         scope.cancel()
+    }
+
+    companion object {
+        const val MAX_RECONNECT_ATTEMPTS = 25
     }
 }

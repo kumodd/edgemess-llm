@@ -1,5 +1,6 @@
 package com.edgemesh.llm.security
 
+import com.edgemesh.llm.network.NetworkInterfaceBinder
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x509.Extension
 import org.bouncycastle.asn1.x509.KeyUsage
@@ -65,6 +66,9 @@ class EphemeralTlsIdentity(
         pinnedPeerFingerprints.clear()
     }
 
+    fun isExpiringSoon(thresholdMs: Long = 3_600_000L): Boolean =
+        certificate.notAfter.time - System.currentTimeMillis() <= thresholdMs
+
     fun exportPinnedPeers(): List<String> = pinnedPeerFingerprints.toList()
 
     fun encodePrivateKeyBase64(): String =
@@ -101,7 +105,8 @@ class EphemeralTlsIdentity(
         host: String,
         port: Int,
         expectedPeerFingerprint: String? = null,
-        connectTimeoutMs: Int = 5000
+        connectTimeoutMs: Int = 5000,
+        localBindAddress: InetAddress? = null
     ): SSLSocket {
         val ctx = buildSslContext(
             requirePinnedPeer = expectedPeerFingerprint != null,
@@ -109,8 +114,17 @@ class EphemeralTlsIdentity(
         )
         val socket = ctx.socketFactory.createSocket() as SSLSocket
         socket.enabledProtocols = selectSupportedTlsProtocols(socket.supportedProtocols)
+        socket.keepAlive = true
+        val effectiveBind = localBindAddress
+            ?: if (host.startsWith("192.168.49.")) NetworkInterfaceBinder.findP2pLocalAddress() else null
+        if (effectiveBind != null) {
+            socket.bind(InetSocketAddress(effectiveBind, 0))
+        }
+        val hsTimeout = connectTimeoutMs.coerceAtLeast(5000)
+        socket.soTimeout = hsTimeout
         socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
         socket.startHandshake()
+        socket.soTimeout = 0
         return socket
     }
 
@@ -227,7 +241,7 @@ class EphemeralTlsIdentity(
             }
         }
 
-        return SSLContext.getInstance("TLSv1.3").apply {
+        return SSLContext.getInstance("TLS").apply {
             init(arrayOf<KeyManager>(keyManager), arrayOf<TrustManager>(trustManager), SecureRandom())
         }
     }
@@ -246,7 +260,7 @@ class EphemeralTlsIdentity(
 
             val now = System.currentTimeMillis()
             val notBefore = Date(now - 60_000L)
-            val notAfter = Date(now + 24L * 60L * 60L * 1000L)
+            val notAfter = Date(now + 30L * 24L * 60L * 60L * 1000L)
             val serial = BigInteger(128, SecureRandom()).abs().add(BigInteger.ONE)
             val subject = X500Name("CN=EdgeMesh-$nodeId,O=EdgeMeshLocalCluster")
 

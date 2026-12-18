@@ -119,8 +119,11 @@ object NativeInferenceBridge {
         val contextLength: Int = 4096,
         val headCount: Int = 32,
         val headCountKv: Int = 8,
+        val headDim: Int = 128,
+        val slidingWindowSize: Int = 0,
         val vocabSize: Int = 32000,
         val parameterEstimate: Long = 0,
+        val embeddingAndHeadBytes: Long = 0,
         val layerRanges: List<LayerRangeSpec> = emptyList()
     )
 
@@ -144,8 +147,11 @@ object NativeInferenceBridge {
                     contextLength = parsed.contextLength,
                     headCount = parsed.headCount,
                     headCountKv = parsed.headCountKv,
+                    headDim = parsed.headDim,
+                    slidingWindowSize = parsed.slidingWindowSize,
                     vocabSize = parsed.vocabSize,
                     parameterEstimate = parsed.parameterEstimate,
+                    embeddingAndHeadBytes = parsed.embeddingAndHeadBytes,
                     isDemoSynthetic = isDemoSynthetic,
                     layerRanges = parsed.layerRanges
                 )
@@ -378,6 +384,63 @@ object NativeInferenceBridge {
         return nativeLoadRealLlamaModel(modelPath, nCtx, nThreads)
     }
 
+    fun loadRealLlamaModelDistributed(
+        modelPath: String,
+        nCtx: Int = 2048,
+        nThreads: Int = 4,
+        rpcEndpoints: Array<String> = emptyArray(),
+        remoteLayerCount: Int = 0,
+        tensorSplit: FloatArray = floatArrayOf(),
+        useQ8KvCache: Boolean = true,
+        lowRamMode: Boolean = false
+    ): Boolean {
+        if (!isNativeLoaded) return false
+        return nativeLoadRealLlamaModelDistributed(
+            modelPath = modelPath,
+            nCtx = nCtx,
+            nThreads = nThreads,
+            rpcEndpoints = rpcEndpoints,
+            remoteLayerCount = remoteLayerCount,
+            tensorSplit = tensorSplit,
+            useQ8KvCache = useQ8KvCache,
+            lowRamMode = lowRamMode
+        )
+    }
+
+    fun getLastRealLlamaError(): String {
+        if (!isNativeLoaded) return "Native C++ library not loaded"
+        return nativeGetLastRealLlamaError()
+    }
+
+    fun shrinkRealLlamaKvCache(keepRecentTokens: Int) {
+        if (isNativeLoaded) nativeShrinkRealLlamaKvCache(keepRecentTokens)
+    }
+
+    fun setRealLlamaThermalCooldown(cooldownMs: Long) {
+        if (isNativeLoaded) nativeSetRealLlamaThermalCooldown(cooldownMs)
+    }
+
+    fun startRpcWorkerServer(
+        bindHost: String,
+        port: Int,
+        cacheDir: String,
+        nThreads: Int,
+        memLimitBytes: Long
+    ): Pair<Long, Int> {
+        if (!isNativeLoaded) return -1L to 0
+        val res = nativeStartRpcWorkerServer(bindHost, port, cacheDir, nThreads, memLimitBytes)
+        return res.getOrElse(0) { -1L } to res.getOrElse(1) { 0L }.toInt()
+    }
+
+    fun stopRpcWorkerServer(serverHandle: Long) {
+        if (isNativeLoaded && serverHandle > 0L) nativeStopRpcWorkerServer(serverHandle)
+    }
+
+    fun getProcessRssBytes(): Long {
+        if (!isNativeLoaded) return 0L
+        return nativeGetProcessRssBytes()
+    }
+
     fun unloadRealLlamaModel() {
         if (isNativeLoaded) nativeUnloadRealLlamaModel()
     }
@@ -468,6 +531,28 @@ object NativeInferenceBridge {
     private external fun nativeGetShardTelemetry(handle: Long): LongArray
     private external fun nativeUnloadShard(handle: Long)
     private external fun nativeLoadRealLlamaModel(modelPath: String, nCtx: Int, nThreads: Int): Boolean
+    private external fun nativeLoadRealLlamaModelDistributed(
+        modelPath: String,
+        nCtx: Int,
+        nThreads: Int,
+        rpcEndpoints: Array<String>,
+        remoteLayerCount: Int,
+        tensorSplit: FloatArray,
+        useQ8KvCache: Boolean,
+        lowRamMode: Boolean
+    ): Boolean
+    private external fun nativeGetLastRealLlamaError(): String
+    private external fun nativeShrinkRealLlamaKvCache(keepRecentTokens: Int)
+    private external fun nativeSetRealLlamaThermalCooldown(cooldownMs: Long)
+    private external fun nativeStartRpcWorkerServer(
+        bindHost: String,
+        port: Int,
+        cacheDir: String,
+        nThreads: Int,
+        memLimitBytes: Long
+    ): LongArray
+    private external fun nativeStopRpcWorkerServer(serverHandle: Long)
+    private external fun nativeGetProcessRssBytes(): Long
     private external fun nativeUnloadRealLlamaModel()
     private external fun nativeResetRealLlamaKvCache()
     private external fun nativeAbortRealLlama()

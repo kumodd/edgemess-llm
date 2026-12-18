@@ -17,7 +17,9 @@ data class PairingPayload(
     val transferPort: Int = DEFAULT_TRANSFER_PORT,
     val pin: String,
     val certFingerprintSha256: String,
-    val wifiDirectSsid: String = ""
+    val wifiDirectSsid: String = "",
+    val wifiDirectPassphrase: String = "",
+    val wifiDirectHost: String = ""
 ) {
     fun toUriString(): String {
         fun enc(v: String) = URLEncoder.encode(v, "UTF-8")
@@ -32,6 +34,12 @@ data class PairingPayload(
             append("&fp=").append(enc(certFingerprintSha256))
             if (wifiDirectSsid.isNotBlank()) {
                 append("&s=").append(enc(wifiDirectSsid))
+            }
+            if (wifiDirectPassphrase.isNotBlank()) {
+                append("&wp=").append(enc(wifiDirectPassphrase))
+            }
+            if (wifiDirectHost.isNotBlank()) {
+                append("&ph=").append(enc(wifiDirectHost))
             }
         }
     }
@@ -78,7 +86,9 @@ data class PairingPayload(
                     transferPort = params["mp"]?.toIntOrNull() ?: DEFAULT_TRANSFER_PORT,
                     pin = pin,
                     certFingerprintSha256 = fp,
-                    wifiDirectSsid = params["s"].orEmpty()
+                    wifiDirectSsid = params["s"].orEmpty(),
+                    wifiDirectPassphrase = params["wp"].orEmpty(),
+                    wifiDirectHost = params["ph"].orEmpty()
                 )
             )
         }

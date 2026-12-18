@@ -1,6 +1,7 @@
 package com.edgemesh.llm.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +19,7 @@ import com.edgemesh.llm.network.WifiDirectClusterManager
 import com.edgemesh.llm.security.PairingPayload
 import com.edgemesh.llm.service.PrimaryClusterService
 import com.edgemesh.llm.service.WorkerForegroundService
+import com.edgemesh.llm.ui.theme.ThemeMode
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,11 +38,15 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
 
     private val app = application as EdgeMeshApplication
     private val clusterManager: ClusterManager = app.clusterManager
+    private val uiPrefs = application.getSharedPreferences("edgemesh_ui_prefs", Context.MODE_PRIVATE)
 
     val primaryState: StateFlow<PrimaryClusterCoordinator.CoordinatorUiState> = clusterManager.primaryState
     val workerState: StateFlow<WorkerNodeEngine.WorkerUiState> = clusterManager.workerState
     val networkState: StateFlow<WifiDirectClusterManager.NetworkState> = clusterManager.networkState
     val discoveredPeers: StateFlow<List<WifiDirectClusterManager.DiscoveredPeer>> = clusterManager.discoveredPeers
+
+    private val _themeMode = MutableStateFlow(readSavedThemeMode())
+    val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -156,8 +162,8 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
     fun connectWorkerViaUri(uriText: String) {
         val parsed = PairingPayload.parseUri(uriText)
         parsed.onSuccess { payload ->
-            runCatching { WorkerForegroundService.start(app) }
             clusterManager.connectWorkerToPrimary(payload)
+            runCatching { WorkerForegroundService.start(app) }
         }.onFailure { err ->
             _toastMessage.value = err.message ?: "Invalid pairing QR/URI"
         }
@@ -177,8 +183,8 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
             pin = cleanPin,
             certFingerprintSha256 = ""
         )
-        runCatching { WorkerForegroundService.start(app) }
         clusterManager.connectWorkerToPrimary(payload)
+        runCatching { WorkerForegroundService.start(app) }
     }
 
     fun connectWifiDirectPeer(deviceAddress: String) {
@@ -262,7 +268,9 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
             if (ok) {
                 _navEvents.send(EdgeMeshRoute.PrimaryWorkspace)
             } else {
-                _toastMessage.value = "Shard distribution or SHA-256 verification failed"
+                _toastMessage.value = primaryState.value.statusBanner.ifBlank {
+                    "Model distribution failed — check cluster RAM and connection"
+                }
             }
         }
     }
@@ -314,5 +322,19 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
 
     fun clearToast() {
         _toastMessage.value = null
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        _themeMode.value = mode
+        uiPrefs.edit().putString("theme_mode", mode.name).apply()
+    }
+
+    fun toggleLightDark(currentlyDark: Boolean) {
+        setThemeMode(if (currentlyDark) ThemeMode.LIGHT else ThemeMode.DARK)
+    }
+
+    private fun readSavedThemeMode(): ThemeMode {
+        val raw = uiPrefs.getString("theme_mode", null) ?: return ThemeMode.SYSTEM
+        return runCatching { ThemeMode.valueOf(raw) }.getOrDefault(ThemeMode.SYSTEM)
     }
 }

@@ -48,8 +48,14 @@ object NetworkInterfaceBinder {
         for (nif in interfaces) {
             if (!nif.isUp || nif.isLoopback) continue
             val name = nif.name.lowercase()
-            // Strictly exclude cellular, VPN, and tunnel interfaces
-            if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("tun") || name.startsWith("ppp")) {
+            // Strictly exclude cellular, USB tethering, VPN, and virtual/tunnel interfaces
+            if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("tun") ||
+                name.startsWith("ppp") || name.startsWith("rndis") || name.startsWith("usb") ||
+                name.startsWith("ncm") || name.startsWith("bt-pan") || name.startsWith("dummy") ||
+                name.startsWith("v4-") || name.startsWith("epdg") || name.startsWith("ipsec") ||
+                name.startsWith("sit") || name.startsWith("ip6tnl") || name.startsWith("clat") ||
+                name == "lo"
+            ) {
                 continue
             }
             for (addr in nif.inetAddresses.toList()) {
@@ -81,6 +87,23 @@ object NetworkInterfaceBinder {
             isWifiDirectP2p = false,
             isLoopback = true
         )
+    }
+
+    fun findP2pLocalAddress(): InetAddress? {
+        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
+            .getOrDefault(emptyList())
+        for (nif in interfaces) {
+            if (!nif.isUp || nif.isLoopback) continue
+            val name = nif.name.lowercase()
+            for (addr in nif.inetAddresses.toList()) {
+                if (addr !is Inet4Address) continue
+                val ip = addr.hostAddress.orEmpty()
+                if (name.startsWith("p2p") || ip.startsWith("192.168.49.")) {
+                    return addr
+                }
+            }
+        }
+        return null
     }
 
     fun isPrivateOrLoopbackHost(host: String): Boolean {

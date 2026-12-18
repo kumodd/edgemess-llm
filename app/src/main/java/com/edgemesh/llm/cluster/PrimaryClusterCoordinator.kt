@@ -1,7 +1,12 @@
 package com.edgemesh.llm.cluster
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.os.Build
 import com.edgemesh.llm.inference.AttachmentProcessor
 import com.edgemesh.llm.inference.EdgeMeshTokenizer
 import com.edgemesh.llm.inference.NativeInferenceBridge
@@ -34,10 +39,12 @@ import com.edgemesh.llm.network.ControlMessage
 import com.edgemesh.llm.network.ModelTransferChannel
 import com.edgemesh.llm.network.NetworkInterfaceBinder
 import com.edgemesh.llm.network.TensorHopClient
+import com.edgemesh.llm.network.TlsRpcTunnel
 import com.edgemesh.llm.network.WifiDirectClusterManager
 import com.edgemesh.llm.security.EphemeralTlsIdentity
 import com.edgemesh.llm.security.PairingPayload
 import com.edgemesh.llm.security.Spake2Handshake
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -47,7 +54,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -124,11 +131,14 @@ class PrimaryClusterCoordinator(
         val host: String,
         val tensorPort: Int,
         val transferPort: Int,
+        @Volatile var rpcTlsPort: Int,
         val certFingerprint: String,
         val controlSocket: SSLSocket,
         val controlOut: DataOutputStream,
         val writeMutex: Mutex = Mutex(),
         var tensorClient: TensorHopClient? = null,
+        var rpcProxy: TlsRpcTunnel.PrimaryRpcTlsProxy? = null,
+        @Volatile var expectedPlanEpoch: Long = 0L,
         var pendingVerifyAck: CompletableDeferred<ControlMessage.ShardVerifiedAck>? = null,
         var lastPongAtMs: Long = System.currentTimeMillis(),
         var missedHeartbeats: Int = 0
@@ -140,6 +150,8 @@ class PrimaryClusterCoordinator(
         }
 
         fun closeAll() {
+            runCatching { rpcProxy?.close() }
+            rpcProxy = null
             runCatching { tensorClient?.close() }
             tensorClient = null
             runCatching { controlSocket.close() }
@@ -189,6 +201,42 @@ class PrimaryClusterCoordinator(
             }
         }
         scope.launch {
+            wifiManager.networkState.collect { net ->
+                _state.update { cur ->
+                    val payload = cur.pairingPayload ?: return@update cur
+                    if (cur.isLoopbackTestbed || cur.stage == ClusterStage.IDLE || !net.isGroupFormed || !net.isGroupOwner) {
+                        return@update cur
+                    }
+                    val goIp = net.groupOwnerIp.ifBlank { "192.168.49.1" }
+                    val nextSsid = net.groupSsid.ifBlank { payload.wifiDirectSsid }
+                    val nextPass = net.groupPassphrase.ifBlank { payload.wifiDirectPassphrase }
+                    val shouldUpdateHost = payload.primaryHost == "127.0.0.1" ||
+                        payload.primaryHost.isBlank() ||
+                        payload.primaryHost.startsWith("192.168.49.")
+                    val nextHost = if (shouldUpdateHost) goIp else payload.primaryHost
+                    val updatedPayload = payload.copy(
+                        primaryHost = nextHost,
+                        wifiDirectSsid = nextSsid,
+                        wifiDirectPassphrase = nextPass,
+                        wifiDirectHost = goIp
+                    )
+                    val nextBoundIf = if (cur.health.boundInterface == "lo") "p2p0" else cur.health.boundInterface
+                    if (updatedPayload == payload && cur.health.boundInterface == nextBoundIf) {
+                        return@update cur
+                    }
+                    cur.copy(
+                        pairingPayload = updatedPayload,
+                        health = cur.health.copy(boundInterface = nextBoundIf),
+                        statusBanner = if (cur.stage == ClusterStage.PAIRING) {
+                            "Cluster ${cur.clusterId} active on $nextHost — scan QR or enter PIN ${updatedPayload.pin} on Supporting phones (up to ${cur.clusterConfig.maxDevices} devices)"
+                        } else {
+                            cur.statusBanner
+                        }
+                    )
+                }
+            }
+        }
+        scope.launch {
             deviceRegistry.snapshot.collect { snap ->
                 _state.update { cur ->
                     if (cur.stage == ClusterStage.IDLE && snap.nodes.isEmpty()) {
@@ -221,7 +269,9 @@ class PrimaryClusterCoordinator(
                                 recommendedClusterSize = rec.recommendedClusterSize,
                                 maxConfiguredDevices = cur.clusterConfig.maxDevices,
                                 aggregateThroughputMbps = avgThroughput,
-                                totalClusterRamBytes = online.sumOf { it.capability.availableRamBytes }
+                                totalClusterRamBytes = online.sumOf {
+                                    it.telemetry?.availableRamBytes?.takeIf { ram -> ram > 0L } ?: it.capability.availableRamBytes
+                                }
                             )
                         )
                     }
@@ -240,9 +290,22 @@ class PrimaryClusterCoordinator(
 
     private val workerLinks = ConcurrentHashMap<String, WorkerLink>()
     private val provisioningNodes = ConcurrentHashMap.newKeySet<String>()
+    private val spakeFailureMap = ConcurrentHashMap<String, Pair<Int, Long>>()
     private val localTestbedWorkers = mutableListOf<WorkerNodeEngine>()
     private val lifecycleMutex = Mutex()
     private val topologySyncMutex = Mutex()
+    @Volatile
+    private var networkCallbackRegistered: Boolean = false
+
+    private val primaryNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            refreshPrimaryBindIpOnNetworkChange()
+        }
+
+        override fun onLost(network: Network) {
+            refreshPrimaryBindIpOnNetworkChange()
+        }
+    }
 
     @Volatile
     private var savedTopologyAssignments: List<ShardAssignment> = emptyList()
@@ -270,6 +333,7 @@ class PrimaryClusterCoordinator(
     private var conversationTokens = mutableListOf<Int>()
     private val requestIdSeq = AtomicInteger(1)
     private val heartbeatSeq = AtomicLong(1)
+    private val planEpochSeq = AtomicLong(1L)
 
     suspend fun restoreSavedSessionIfNeeded(): Boolean {
         val saved = sessionStore?.read() ?: return false
@@ -285,7 +349,7 @@ class PrimaryClusterCoordinator(
                     certificateBase64 = ps.certificateBase64,
                     pinnedPeers = ps.pinnedWorkerFingerprints
                 )
-            }.getOrNull()
+            }.getOrNull()?.takeUnless { it.isExpiringSoon() }
         } else null
 
         startPrimaryCluster(
@@ -341,7 +405,29 @@ class PrimaryClusterCoordinator(
             wifiManager.createPrimaryPrivateGroup(clusterId, boundControlPort)
         }
 
-        val hostIp = bindInfo.address.hostAddress ?: "127.0.0.1"
+        val netSnap = wifiManager.networkState.value
+        val p2pSsid = if (!preferLoopbackTestbed) {
+            netSnap.groupSsid.ifBlank {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "DIRECT-EM-${clusterId.takeLast(4)}" else ""
+            }
+        } else ""
+        val p2pPass = if (!preferLoopbackTestbed) {
+            netSnap.groupPassphrase.ifBlank {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "EdgeMesh-${clusterId.takeLast(4)}" else ""
+            }
+        } else ""
+        val p2pHost = if (!preferLoopbackTestbed) {
+            netSnap.groupOwnerIp.ifBlank { "192.168.49.1" }
+        } else ""
+
+        val useP2pFallback = !preferLoopbackTestbed && bindInfo.isLoopback
+        val hostIp = if (useP2pFallback) {
+            p2pHost
+        } else {
+            bindInfo.address.hostAddress ?: "127.0.0.1"
+        }
+        val effectiveBoundIf = if (useP2pFallback) "p2p0" else bindInfo.interfaceName
+
         val payload = PairingPayload(
             clusterId = clusterId,
             primaryHost = hostIp,
@@ -350,7 +436,9 @@ class PrimaryClusterCoordinator(
             transferPort = PairingPayload.DEFAULT_TRANSFER_PORT,
             pin = pin,
             certFingerprintSha256 = identity.fingerprintSha256,
-            wifiDirectSsid = wifiManager.networkState.value.groupSsid
+            wifiDirectSsid = p2pSsid,
+            wifiDirectPassphrase = p2pPass,
+            wifiDirectHost = p2pHost
         )
 
         val primaryCap = profiler.profileDevice(
@@ -452,7 +540,7 @@ class PrimaryClusterCoordinator(
                     recommendedClusterSize = initialRec.recommendedClusterSize,
                     maxConfiguredDevices = restoredConfig.maxDevices,
                     totalClusterRamBytes = primaryCap.availableRamBytes,
-                    boundInterface = bindInfo.interfaceName,
+                    boundInterface = effectiveBoundIf,
                     wifiBandLabel = wifiManager.networkState.value.wifiBandLabel,
                     isOfflineVerified = true
                 ),
@@ -466,6 +554,9 @@ class PrimaryClusterCoordinator(
 
         startControlAcceptLoop(server, identity, payload)
         startWatchdogLoop()
+        if (!preferLoopbackTestbed) {
+            registerPrimaryNetworkCallback()
+        }
 
         if (preferLoopbackTestbed) {
             spawnLoopbackTestbedWorkers(payload)
@@ -617,8 +708,9 @@ class PrimaryClusterCoordinator(
             }
             socket.tcpNoDelay = true
             socket.keepAlive = true
-            socket.soTimeout = 25_000
+            socket.soTimeout = 10_000
             socket.startHandshake()
+            socket.soTimeout = 25_000
             val peerCertFp = EphemeralTlsIdentity.extractPeerFingerprint(socket)
             val cipher = socket.session.cipherSuite ?: "TLS_AES_256_GCM_SHA384"
 
@@ -627,6 +719,20 @@ class PrimaryClusterCoordinator(
 
             val hello = ControlFraming.readFrame(inp) as? ControlMessage.Spake2Hello
                 ?: throw SecurityException("Expected SPAKE2 hello")
+
+            val nowMs = System.currentTimeMillis()
+            val failRecord = spakeFailureMap[remoteIp]
+            if (failRecord != null && failRecord.first >= 5 && (nowMs - failRecord.second) < 30_000L) {
+                val waitSec = ((30_000L - (nowMs - failRecord.second)) / 1000L + 1L).coerceAtLeast(1L)
+                ControlFraming.writeFrame(
+                    out,
+                    ControlMessage.PairingResult(
+                        accepted = false,
+                        reason = "Too many failed PIN attempts — retry in ${waitSec}s"
+                    )
+                )
+                return
+            }
 
             // Dynamic configurable cluster limit (no hardcoded 3-device cap; supports 2–15+ phones + idle standby spares)
             val cfg = _state.value.clusterConfig
@@ -678,6 +784,8 @@ class PrimaryClusterCoordinator(
                 ?: throw SecurityException("Expected SPAKE2 verify")
 
             if (!spake.verifyPeerConfirmation(verify.workerConfirmHex)) {
+                val prevCount = spakeFailureMap[remoteIp]?.first ?: 0
+                spakeFailureMap[remoteIp] = (prevCount + 1) to System.currentTimeMillis()
                 ControlFraming.writeFrame(
                     out,
                     ControlMessage.PairingResult(accepted = false, reason = "SPAKE2 PIN verification failed")
@@ -685,6 +793,7 @@ class PrimaryClusterCoordinator(
                 return
             }
 
+            spakeFailureMap.remove(remoteIp)
             // Authenticated! Pin worker certificate for Port B & Port C
             identity.pinPeerFingerprint(peerCertFp)
             ControlFraming.writeFrame(
@@ -713,6 +822,7 @@ class PrimaryClusterCoordinator(
                 host = resolvedWorkerHost,
                 tensorPort = hello.workerTensorPort,
                 transferPort = hello.workerTransferPort,
+                rpcTlsPort = hello.workerRpcTlsPort,
                 certFingerprint = peerCertFp,
                 controlSocket = socket,
                 controlOut = out
@@ -892,7 +1002,9 @@ class PrimaryClusterCoordinator(
                 val msg = ControlFraming.readFrame(inp)
                 when (msg) {
                     is ControlMessage.ShardVerifiedAck -> {
-                        link.pendingVerifyAck?.complete(msg)
+                        if (msg.planEpoch == 0L || link.expectedPlanEpoch == 0L || msg.planEpoch == link.expectedPlanEpoch) {
+                            link.pendingVerifyAck?.complete(msg)
+                        }
                     }
                     is ControlMessage.HeartbeatPong -> {
                         val rtt = (System.currentTimeMillis() - msg.echoSentAtMs).toDouble().coerceAtLeast(0.1)
@@ -917,13 +1029,15 @@ class PrimaryClusterCoordinator(
     private suspend fun provisionWorkerShard(
         clusterId: String,
         model: GgufModelMetadata,
-        modelFile: File,
+        modelFile: File?,
         assignment: ShardAssignment,
         link: WorkerLink,
-        identity: EphemeralTlsIdentity
+        identity: EphemeralTlsIdentity,
+        planEpoch: Long = planEpochSeq.getAndIncrement()
     ): Boolean = withContext(Dispatchers.IO) {
         try {
             val initialAckDeferred = CompletableDeferred<ControlMessage.ShardVerifiedAck>()
+            link.expectedPlanEpoch = planEpoch
             link.pendingVerifyAck = initialAckDeferred
 
             link.sendControl(
@@ -933,15 +1047,16 @@ class PrimaryClusterCoordinator(
                     hiddenDim = model.embeddingLength,
                     assignment = assignment,
                     transferHost = link.host,
-                    transferPort = link.transferPort
+                    transferPort = link.transferPort,
+                    planEpoch = planEpoch
                 )
             )
 
-            // Worker replies in <10 ms with either verified=true (RAM/sidecar cache hit) or errorMessage="CACHE_MISS"
+            // Worker replies in <10 ms with verified=true (ggml-rpc ready or cache hit) or CACHE_MISS
             val initialAck = withTimeoutOrNull(6_000L) { initialAckDeferred.await() }
             val finalAck = if (initialAck != null && initialAck.verified) {
                 initialAck
-            } else {
+            } else if (assignment.transferBytes > 0L && modelFile != null) {
                 val streamAckDeferred = CompletableDeferred<ControlMessage.ShardVerifiedAck>()
                 link.pendingVerifyAck = streamAckDeferred
                 val transferRes = ModelTransferChannel.streamShardToWorker(
@@ -972,10 +1087,15 @@ class PrimaryClusterCoordinator(
                     it.copy(connectionState = NodeConnectionState.VERIFYING_SHARD, transferProgress = 1f)
                 }
                 withTimeoutOrNull(15_000L) { streamAckDeferred.await() }
+            } else {
+                initialAck
             }
 
             val ok = finalAck != null && finalAck.verified
-            if (ok) {
+            if (ok && finalAck.workerRpcTlsPort > 0) {
+                link.rpcTlsPort = finalAck.workerRpcTlsPort
+            }
+            if (ok && assignment.transferBytes > 0L) {
                 link.tensorClient?.close()
                 link.tensorClient = TensorHopClient(
                     tlsIdentity = identity,
@@ -1012,11 +1132,19 @@ class PrimaryClusterCoordinator(
 
         val current = _state.value
         val model = current.selectedModel ?: return@withLock
-        val modelFile = partitioner.ensureModelFileMaterialized(model)
-        if (!modelFile.exists()) return@withLock
         if (workerLinks[workerNodeId] !== link) return@withLock
         val nodeEntry = deviceRegistry.getNode(workerNodeId)
         if (nodeEntry?.participationMode == NodeParticipationMode.IDLE_STANDBY) return@withLock
+
+        if (hasActiveLlamaBackbone) {
+            // Real ggml-rpc mode: rebalance across active nodes including the newly joined worker
+            savedTopologyAssignments = emptyList()
+            distributeAndInitializeClusterLocked(isFailover = false, overrideAssignments = null)
+            return@withLock
+        }
+
+        val modelFile = partitioner.ensureModelFileMaterialized(model)
+        if (!modelFile.exists()) return@withLock
 
         val knownSaved = savedTopologyAssignments.find { it.nodeId == workerNodeId && it.expectedSha256.isNotBlank() }
             ?: current.nodes.find { it.nodeId == workerNodeId }?.shardAssignment?.takeIf { it.expectedSha256.isNotBlank() }
@@ -1137,24 +1265,35 @@ class PrimaryClusterCoordinator(
 
     /**
      * Step 5 & 6 of User Journey (FR-05, FR-06, FR-07):
-     * Computes optimal proportional layer split, attaches SHA-256 digests, memory-maps Primary shard,
-     * streams Worker shards in parallel over Port C, and verifies SHA-256 ACKs before marking READY.
+     * Computes optimal proportional layer split, provisions encrypted ggml-rpc workers for real GGUF
+     * models (or Port C verified mmap shards in demo mode), and verifies readiness before READY.
      */
-    suspend fun distributeAndInitializeCluster(isFailover: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+    suspend fun distributeAndInitializeCluster(
+        isFailover: Boolean = false,
+        overrideAssignments: List<ShardAssignment>? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        topologySyncMutex.withLock {
+            distributeAndInitializeClusterLocked(isFailover = isFailover, overrideAssignments = overrideAssignments)
+        }
+    }
+
+    private suspend fun distributeAndInitializeClusterLocked(
+        isFailover: Boolean,
+        overrideAssignments: List<ShardAssignment>?
+    ): Boolean {
+        try {
         val current = _state.value
-        val model = current.selectedModel ?: return@withContext false
-        val identity = tlsIdentity ?: return@withContext false
-        val modelFile = partitioner.ensureModelFileMaterialized(model)
-        if (!modelFile.exists()) return@withContext false
+        val model = current.selectedModel ?: return false
+        val identity = tlsIdentity ?: return false
 
         val allOnlineNodes = current.nodes.filter {
             it.role == DeviceRole.PRIMARY ||
                 (it.isOnline && workerLinks.containsKey(it.nodeId))
         }
-        if (allOnlineNodes.isEmpty()) return@withContext false
+        if (allOnlineNodes.isEmpty()) return false
 
         // When autoSelectOptimalDevices is active during fresh setup/failover, align ACTIVE vs IDLE_STANDBY with advisor
-        if (current.clusterConfig.autoSelectOptimalDevices) {
+        if (overrideAssignments == null && current.clusterConfig.autoSelectOptimalDevices) {
             val rec = ClusterBenchmarkAdvisor.evaluateCluster(
                 onlineNodes = allOnlineNodes,
                 model = model,
@@ -1186,28 +1325,323 @@ class PrimaryClusterCoordinator(
                 (it.isActiveParticipant && workerLinks.containsKey(it.nodeId))
         }.ifEmpty { listOf(allOnlineNodes.first()) }
 
+        // Refresh live available RAM per phone before computing feasibility & shard layout
+        val primaryLiveRam = profiler.sampleLiveTelemetry(
+            nodeId = primaryNodeId,
+            nativeHandle = primaryNativeHandle,
+            rttLatencyMs = 0.0,
+            tokensProcessed = primaryTokensProcessed
+        ).availableRamBytes
+        val liveCaps = healthyNodes.map { node ->
+            val liveRam = if (node.role == DeviceRole.PRIMARY) {
+                primaryLiveRam
+            } else {
+                node.telemetry?.availableRamBytes?.takeIf { it > 0L } ?: node.capability.availableRamBytes
+            }
+            node.capability.copy(availableRamBytes = liveRam)
+        }
+
         _state.update {
             it.copy(
                 stage = if (isFailover) ClusterStage.RECOVERING_FAILOVER else ClusterStage.DISTRIBUTING_MODEL,
                 pendingReconfigurationNeeded = false,
+                alerts = it.alerts.filterNot { a -> a.id in setOf("oom-preflight", "dist-load-failed", "dist-error") },
                 statusBanner = if (isFailover) {
                     "Re-allocating model shards across ${healthyNodes.size} active device(s)…"
                 } else {
-                    "Computing execution-balanced layer split & SHA-256 digests across ${healthyNodes.size} device(s)…"
+                    "Computing execution-balanced layer split across ${healthyNodes.size} device(s)…"
                 }
             )
         }
 
         val measuredMap = healthyNodes.filter { it.measuredLayerExecMs > 0.05 }.associate { it.nodeId to it.measuredLayerExecMs }
         val rawPlan = ShardPlanner.computePlan(
-            nodes = healthyNodes.map { it.capability },
+            nodes = liveCaps,
             model = model,
             requestedContextTokens = current.settings.maxContextTokens,
             isFailoverMode = isFailover,
             maxDevices = current.clusterConfig.maxDevices,
             measuredLayerExecMsByNode = measuredMap
         )
-        val verifiedAssignments = partitioner.attachShardChecksums(modelFile, rawPlan.assignments)
+        val baseAssignments = overrideAssignments?.takeIf { it.isNotEmpty() } ?: rawPlan.assignments
+        val realBackbonePath = partitioner.resolveRealLlamaBackbonePath(model)
+        val useRealDistributedLlama = realBackbonePath != null && NativeInferenceBridge.isNativeLoaded
+
+        // Pre-flight feasibility gate: abort gracefully before touching native RAM if cluster lacks safe headroom
+        if (useRealDistributedLlama && !rawPlan.feasible) {
+            val reqBytes = rawPlan.assignments.sumOf { it.estimatedRamBytes }
+            val usableBytes = liveCaps.sumOf { cap ->
+                kotlin.math.min(
+                    (cap.availableRamBytes - ShardPlanner.OS_HEADROOM_RESERVE_BYTES).coerceAtLeast(0L),
+                    (cap.availableRamBytes * 0.78).toLong()
+                )
+            }
+            val breakdown = liveCaps.joinToString(", ") {
+                "${it.deviceName}: ${ShardPlanner.formatGb(it.availableRamBytes)} free"
+            }
+            val msg = "${model.modelName} needs ~${ShardPlanner.formatGb(reqBytes)} across the cluster, " +
+                "but your ${liveCaps.size} phone(s) currently have ~${ShardPlanner.formatGb(usableBytes)} safe RAM " +
+                "($breakdown). Connect another phone, close background apps, or select a smaller model."
+            deviceRegistry.updateAllNodes { node ->
+                if (node.isOnline) node.copy(connectionState = NodeConnectionState.AUTHENTICATED, transferProgress = 0f) else node
+            }
+            _state.update { s ->
+                val alert = ClusterAlert(
+                    id = "oom-preflight",
+                    severity = AlertSeverity.CRITICAL,
+                    title = "Insufficient Cluster RAM for ${model.modelName}",
+                    message = msg
+                )
+                s.copy(
+                    stage = ClusterStage.PAIRING,
+                    shardPlan = rawPlan,
+                    nodes = deviceRegistry.getNodes(),
+                    alerts = s.alerts.filterNot { it.id in setOf("oom-preflight", "dist-load-failed", "dist-error") } + alert,
+                    statusBanner = msg
+                )
+            }
+            _userNotices.tryEmit(msg)
+            return false
+        }
+
+        // Unload previous llama.cpp instance BEFORE tearing down old RPC proxy sockets
+        NativeInferenceBridge.unloadRealLlamaModel()
+        hasActiveLlamaBackbone = false
+        for (link in workerLinks.values) {
+            runCatching { link.rpcProxy?.close() }
+            link.rpcProxy = null
+        }
+        val oldPrimaryHandle = primaryNativeHandle
+        primaryNativeHandle = -1L
+        if (oldPrimaryHandle > 0L) NativeInferenceBridge.unloadShard(oldPrimaryHandle)
+
+        if (useRealDistributedLlama && realBackbonePath != null) {
+            // ---- REAL DISTRIBUTED ggml-rpc + mTLS 1.3 PATH ----
+            val rpcAssignments = baseAssignments.map { a ->
+                if (a.role == DeviceRole.WORKER) {
+                    a.copy(transferBytes = 0L, expectedSha256 = "ggml-rpc")
+                } else {
+                    a
+                }
+            }
+            val plan = rawPlan.copy(assignments = rpcAssignments)
+
+            deviceRegistry.updateAllNodes { node ->
+                val a = rpcAssignments.find { it.nodeId == node.nodeId }
+                if (a != null) {
+                    node.copy(
+                        participationMode = NodeParticipationMode.ACTIVE,
+                        shardAssignment = a,
+                        connectionState = NodeConnectionState.RECEIVING_SHARD,
+                        transferProgress = 0f,
+                        shardVerifiedSha256 = false
+                    )
+                } else if (node.role == DeviceRole.WORKER && node.isOnline) {
+                    node.copy(
+                        participationMode = NodeParticipationMode.IDLE_STANDBY,
+                        shardAssignment = null,
+                        transferProgress = 0f,
+                        shardVerifiedSha256 = false,
+                        connectionState = NodeConnectionState.AUTHENTICATED
+                    )
+                } else {
+                    node
+                }
+            }
+
+            _state.update { state ->
+                state.copy(
+                    shardPlan = plan,
+                    settings = state.settings.copy(maxContextTokens = plan.recommendedContextTokens),
+                    nodes = deviceRegistry.getNodes(),
+                    statusBanner = "Preparing encrypted ggml-rpc tunnels for ${model.modelName}…"
+                )
+            }
+
+            val workerAssignments = rpcAssignments
+                .filter { it.role == DeviceRole.WORKER }
+                .sortedBy { it.startLayer }
+            val epoch = planEpochSeq.getAndIncrement()
+
+            val rpcReadyList = coroutineScope {
+                workerAssignments.map { assign ->
+                    async {
+                        val link = workerLinks[assign.nodeId] ?: return@async null
+                        val ok = provisionWorkerShard(
+                            clusterId = current.clusterId,
+                            model = model,
+                            modelFile = null,
+                            assignment = assign,
+                            link = link,
+                            identity = identity,
+                            planEpoch = epoch
+                        )
+                        if (!ok || link.rpcTlsPort <= 0) return@async null
+                        val proxy = TlsRpcTunnel.PrimaryRpcTlsProxy(
+                            tlsIdentity = identity,
+                            workerHost = link.host,
+                            workerRpcTlsPort = link.rpcTlsPort,
+                            workerCertFingerprint = link.certFingerprint
+                        )
+                        proxy.start(scope)
+                        link.rpcProxy = proxy
+                        Triple(assign, proxy.localEndpoint, assign.layerCount.toFloat())
+                    }
+                }.awaitAll()
+            }
+
+            if (workerAssignments.isNotEmpty() && rpcReadyList.any { it == null }) {
+                for (link in workerLinks.values) {
+                    runCatching { link.rpcProxy?.close() }
+                    link.rpcProxy = null
+                }
+                val errMsg = "One or more workers failed to initialize encrypted ggml-rpc server"
+                for (link in workerLinks.values) {
+                    runCatching { link.sendControl(ControlMessage.ClusterNotice("DISTRIBUTION_ABORTED", errMsg)) }
+                }
+                deviceRegistry.updateAllNodes { node ->
+                    if (node.isOnline) node.copy(connectionState = NodeConnectionState.AUTHENTICATED, transferProgress = 0f) else node
+                }
+                _state.update {
+                    val alert = ClusterAlert(
+                        id = "dist-load-failed",
+                        severity = AlertSeverity.CRITICAL,
+                        title = "Worker RPC Setup Failed",
+                        message = errMsg
+                    )
+                    it.copy(
+                        stage = ClusterStage.PAIRING,
+                        nodes = deviceRegistry.getNodes(),
+                        alerts = it.alerts.filterNot { a -> a.id in setOf("oom-preflight", "dist-load-failed", "dist-error") } + alert,
+                        statusBanner = errMsg
+                    )
+                }
+                _userNotices.tryEmit(errMsg)
+                return false
+            }
+
+            val activeRpcTriples = rpcReadyList.filterNotNull()
+            val rpcEndpoints = activeRpcTriples.map { it.second }.toTypedArray()
+            val tensorSplit = activeRpcTriples.map { it.third }.toFloatArray()
+            val remoteLayerCount = activeRpcTriples.sumOf { it.first.layerCount }
+
+            val primaryNode = healthyNodes.firstOrNull { it.role == DeviceRole.PRIMARY }
+            val primaryAssign = rpcAssignments.firstOrNull { it.role == DeviceRole.PRIMARY }
+            val lowRamMode = if (primaryNode != null && primaryAssign != null) {
+                primaryNode.capability.availableRamBytes < (primaryAssign.estimatedRamBytes * 1.5).toLong()
+            } else {
+                true
+            }
+            val effectiveCtx = plan.recommendedContextTokens.coerceIn(512, model.contextLength.coerceAtLeast(512))
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+            _state.update {
+                it.copy(
+                    statusBanner = "Distributing ${model.modelName} layers across ${1 + rpcEndpoints.size} device(s)…"
+                )
+            }
+
+            val llamaLoaded = NativeInferenceBridge.loadRealLlamaModelDistributed(
+                modelPath = realBackbonePath,
+                nCtx = effectiveCtx,
+                nThreads = threads,
+                rpcEndpoints = rpcEndpoints,
+                remoteLayerCount = remoteLayerCount,
+                tensorSplit = tensorSplit,
+                useQ8KvCache = true,
+                lowRamMode = lowRamMode
+            )
+            if (llamaLoaded) {
+                NativeInferenceBridge.resetRealLlamaKvCache()
+            }
+            hasActiveLlamaBackbone = llamaLoaded
+            val loadErr = if (!llamaLoaded) NativeInferenceBridge.getLastRealLlamaError() else ""
+
+            if (!llamaLoaded) {
+                for (link in workerLinks.values) {
+                    runCatching { link.rpcProxy?.close() }
+                    link.rpcProxy = null
+                }
+                val errMsg = loadErr.ifBlank {
+                    "Insufficient cluster RAM or connection dropped while distributing ${model.modelName}"
+                }
+                for (link in workerLinks.values) {
+                    runCatching { link.sendControl(ControlMessage.ClusterNotice("DISTRIBUTION_ABORTED", errMsg)) }
+                }
+                deviceRegistry.updateAllNodes { node ->
+                    if (node.isOnline) {
+                        node.copy(
+                            transferProgress = 0f,
+                            shardVerifiedSha256 = false,
+                            connectionState = NodeConnectionState.AUTHENTICATED
+                        )
+                    } else node
+                }
+                _state.update { s ->
+                    val alert = ClusterAlert(
+                        id = "dist-load-failed",
+                        severity = AlertSeverity.CRITICAL,
+                        title = "Insufficient Cluster RAM / Load Failed",
+                        message = errMsg
+                    )
+                    s.copy(
+                        stage = ClusterStage.PAIRING,
+                        nodes = deviceRegistry.getNodes(),
+                        alerts = s.alerts.filterNot { it.id in setOf("oom-preflight", "dist-load-failed", "dist-error") } + alert,
+                        statusBanner = errMsg
+                    )
+                }
+                _userNotices.tryEmit(errMsg)
+                return false
+            }
+
+            updateNodeState(primaryNodeId) {
+                it.copy(
+                    transferProgress = 1f,
+                    shardVerifiedSha256 = true,
+                    connectionState = NodeConnectionState.READY
+                )
+            }
+            for (assign in workerAssignments) {
+                updateNodeState(assign.nodeId) {
+                    it.copy(
+                        transferProgress = 1f,
+                        shardVerifiedSha256 = true,
+                        connectionState = NodeConnectionState.READY
+                    )
+                }
+            }
+
+            if (isFailover || rpcAssignments.size >= savedTopologyAssignments.size) {
+                savedTopologyAssignments = rpcAssignments
+            }
+            conversationTokens.clear()
+
+            _state.update { s ->
+                s.copy(
+                    stage = ClusterStage.READY,
+                    nodes = deviceRegistry.getNodes(),
+                    health = s.health.copy(
+                        activeNodeCount = rpcAssignments.size,
+                        peakNodeEstimatedRamBytes = plan.peakEstimatedRamBytes,
+                        kvCachedTokens = 0,
+                        kvMaxTokens = effectiveCtx
+                    ),
+                    statusBanner = if (isFailover) {
+                        "Failover complete! ${rpcAssignments.size}-node distributed cluster ready"
+                    } else {
+                        "Cluster ready (${rpcAssignments.size} device(s), ${model.layerCount} layers distributed via mTLS ggml-rpc)"
+                    }
+                )
+            }
+            persistCoordinatorProgress()
+            return true
+        }
+
+        // ---- DEMO / SYNTHETIC TESTBED PATH (when no real >20 MB GGUF file is downloaded) ----
+        val modelFile = partitioner.ensureModelFileMaterialized(model)
+        if (!modelFile.exists()) return false
+        val verifiedAssignments = partitioner.attachShardChecksums(modelFile, baseAssignments)
         val plan = rawPlan.copy(assignments = verifiedAssignments)
 
         deviceRegistry.updateAllNodes { node ->
@@ -1241,7 +1675,6 @@ class PrimaryClusterCoordinator(
             )
         }
 
-        // Materialize & mmap Primary's own shard
         val primaryAssignment = verifiedAssignments.first { it.role == DeviceRole.PRIMARY }
         val primaryShardFile = partitioner.materializePrimaryShard(modelFile, primaryAssignment).getOrElse { err ->
             _state.update {
@@ -1250,11 +1683,8 @@ class PrimaryClusterCoordinator(
                     statusBanner = "Primary shard preparation failed: ${err.message}"
                 )
             }
-            return@withContext false
+            return false
         }
-
-        val oldPrimaryHandle = primaryNativeHandle
-        if (oldPrimaryHandle > 0L) NativeInferenceBridge.unloadShard(oldPrimaryHandle)
 
         primaryNativeHandle = NativeInferenceBridge.loadShardMmap(
             shardPath = primaryShardFile.absolutePath,
@@ -1264,35 +1694,16 @@ class PrimaryClusterCoordinator(
             maxContextTokens = plan.recommendedContextTokens
         )
 
-        val realBackbonePath = partitioner.resolveRealLlamaBackbonePath(model)
-        var llamaLoaded = true
-        if (realBackbonePath != null && NativeInferenceBridge.isNativeLoaded) {
-            _state.update {
-                it.copy(statusBanner = "Binding ${model.modelName} into native llama.cpp engine…")
-            }
-            // Use 4 performance cores on ARM big.LITTLE mobile SoCs to avoid efficiency-core barrier stalls
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            llamaLoaded = NativeInferenceBridge.loadRealLlamaModel(
-                modelPath = realBackbonePath,
-                nCtx = plan.recommendedContextTokens.coerceAtLeast(2048),
-                nThreads = threads
-            )
-            NativeInferenceBridge.resetRealLlamaKvCache()
-            hasActiveLlamaBackbone = llamaLoaded
-        } else {
-            hasActiveLlamaBackbone = false
-        }
-
         updateNodeState(primaryNodeId) {
             it.copy(
                 transferProgress = 1f,
-                shardVerifiedSha256 = primaryNativeHandle > 0L && llamaLoaded,
-                connectionState = if (primaryNativeHandle > 0L && llamaLoaded) NodeConnectionState.READY else NodeConnectionState.FAILED
+                shardVerifiedSha256 = primaryNativeHandle > 0L,
+                connectionState = if (primaryNativeHandle > 0L) NodeConnectionState.READY else NodeConnectionState.FAILED
             )
         }
 
-        // Stream & verify all Worker shards in parallel over Port C (with instant disk-cache fast-path!)
         val workerAssignments = verifiedAssignments.filter { it.role == DeviceRole.WORKER }
+        val epoch = planEpochSeq.getAndIncrement()
         val results = coroutineScope {
             workerAssignments.map { assignment ->
                 async {
@@ -1303,13 +1714,14 @@ class PrimaryClusterCoordinator(
                         modelFile = modelFile,
                         assignment = assignment,
                         link = link,
-                        identity = identity
+                        identity = identity,
+                        planEpoch = epoch
                     )
                 }
             }.awaitAll()
         }
 
-        val allOk = primaryNativeHandle > 0L && llamaLoaded && results.all { it }
+        val allOk = primaryNativeHandle > 0L && results.all { it }
         if (allOk && (isFailover || verifiedAssignments.size >= savedTopologyAssignments.size)) {
             savedTopologyAssignments = verifiedAssignments
         }
@@ -1336,7 +1748,47 @@ class PrimaryClusterCoordinator(
             )
         }
         if (allOk) persistCoordinatorProgress()
-        allOk
+        return allOk
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            NativeInferenceBridge.unloadRealLlamaModel()
+            hasActiveLlamaBackbone = false
+            val h = primaryNativeHandle
+            primaryNativeHandle = -1L
+            if (h > 0L) NativeInferenceBridge.unloadShard(h)
+            for (link in workerLinks.values) {
+                runCatching { link.rpcProxy?.close() }
+                link.rpcProxy = null
+            }
+            val modelName = _state.value.selectedModel?.modelName ?: "model"
+            val detail = when (t) {
+                is OutOfMemoryError -> "Out of memory while preparing $modelName. Connect another phone or choose a smaller model."
+                else -> "Distribution aborted: ${t.message ?: t.javaClass.simpleName}"
+            }
+            for (link in workerLinks.values) {
+                runCatching { link.sendControl(ControlMessage.ClusterNotice("DISTRIBUTION_ABORTED", detail)) }
+            }
+            deviceRegistry.updateAllNodes { node ->
+                if (node.isOnline) node.copy(connectionState = NodeConnectionState.AUTHENTICATED, transferProgress = 0f) else node
+            }
+            _state.update { s ->
+                val alert = ClusterAlert(
+                    id = "dist-error",
+                    severity = AlertSeverity.CRITICAL,
+                    title = "Model Distribution Failed",
+                    message = detail
+                )
+                s.copy(
+                    stage = ClusterStage.PAIRING,
+                    nodes = deviceRegistry.getNodes(),
+                    alerts = s.alerts.filterNot { it.id in setOf("oom-preflight", "dist-load-failed", "dist-error") } + alert,
+                    statusBanner = detail
+                )
+            }
+            _userNotices.tryEmit(detail)
+            return false
+        }
     }
 
     /**
@@ -1354,7 +1806,7 @@ class PrimaryClusterCoordinator(
         }
         if (cleanPrompt.isEmpty() || current.isGenerating) return
         val model = current.selectedModel ?: return
-        if (primaryNativeHandle <= 0L) return
+        if (!hasActiveLlamaBackbone && primaryNativeHandle <= 0L) return
 
         val userMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
@@ -1399,7 +1851,25 @@ class PrimaryClusterCoordinator(
                     .mapNotNull { workerLinks[it.nodeId] }
 
                 if (hasActiveLlamaBackbone && NativeInferenceBridge.isNativeLoaded) {
-                    // ---- REAL llama.cpp GGUF Inference + Concurrent TLS 1.3 Pipeline Ring Sync ----
+                    // ---- REAL llama.cpp GGUF Inference (distributed via ggml-rpc over mTLS 1.3 or single-device) ----
+                    val orderedWorkerIds = orderedWorkers.map { it.nodeId }.toSet()
+                    setActiveWorkersConnectionState(orderedWorkerIds, NodeConnectionState.PROCESSING)
+                    broadcastInferenceStatusToWorkers(
+                        workers = orderedWorkers,
+                        status = ControlMessage.InferenceStatusSync(
+                            isGenerating = true,
+                            phase = "PREFILL",
+                            modelName = model.modelName,
+                            turnTokensGenerated = 0,
+                            totalTokensProcessed = primaryTokensProcessed,
+                            currentTps = 0.0,
+                            avgStepMs = 0.0,
+                            kvCachedTokens = _state.value.health.kvCachedTokens,
+                            kvMaxTokens = settings.maxContextTokens,
+                            activeNodes = activeOrderedNodes.size
+                        )
+                    )
+
                     val historyMessages = _state.value.messages.filter { msg ->
                         msg.id != assistantMsgId &&
                             (msg.text.isNotBlank() || msg.attachments.isNotEmpty()) &&
@@ -1423,50 +1893,10 @@ class PrimaryClusterCoordinator(
                     val roles = roleList.toTypedArray()
                     val contents = contentList.toTypedArray()
 
-                    var latestHopMs = 0.0
-                    var hopSumMs = 0.0
-                    var hopCount = 0
-                    val ringPulseChannel = Channel<Pair<Int, Int>>(Channel.CONFLATED)
-
-                    // Concurrent pipeline ring worker sync over TLS 1.3 Port B (dynamically tracks live READY workers)
-                    val ringSyncJob = launch(Dispatchers.IO) {
-                        for ((seqPos, tokenId) in ringPulseChannel) {
-                            if (!isActive) break
-                            val liveReadyWorkers = _state.value.nodes
-                                .filter {
-                                    it.role == DeviceRole.WORKER &&
-                                        it.isActiveParticipant &&
-                                        it.shardAssignment != null &&
-                                        (it.connectionState == NodeConnectionState.READY || it.connectionState == NodeConnectionState.PROCESSING)
-                                }
-                                .sortedBy { it.shardAssignment?.startLayer ?: Int.MAX_VALUE }
-                                .mapNotNull { workerLinks[it.nodeId]?.takeIf { link -> link.tensorClient != null } }
-                            if (liveReadyWorkers.isEmpty()) continue
-                            runCatching {
-                                val embed = tokenizer.embedTokens(
-                                    tokenIds = intArrayOf(tokenId),
-                                    startSeqPos = seqPos,
-                                    precision = precision
-                                )
-                                val (_, hopMs) = executePipelineRing(
-                                    inputActivation = embed,
-                                    seqPos = seqPos,
-                                    chunkLen = 1,
-                                    hiddenDim = model.embeddingLength,
-                                    precision = precision,
-                                    isPrefillChunk = false,
-                                    orderedWorkers = liveReadyWorkers
-                                )
-                                latestHopMs = hopMs
-                                hopSumMs += hopMs
-                                hopCount++
-                            }
-                        }
-                    }
-
                     val rawBuilder = StringBuilder()
                     var firstTokenAtNs = 0L
                     var lastUiEmitNs = 0L
+                    var lastWorkerSyncNs = 0L
 
                     val llamaStats = NativeInferenceBridge.generateRealLlamaStream(
                         roles = roles,
@@ -1481,15 +1911,14 @@ class PrimaryClusterCoordinator(
 
                         rawBuilder.append(piece)
                         primaryTokensProcessed++
-                        ringPulseChannel.trySend(kvUsed to genCount)
+
+                        val decodeElapsedSec = ((nowNs - firstTokenAtNs) / 1e9).coerceAtLeast(0.005)
+                        val tps = genCount / decodeElapsedSec
 
                         // Coalesce UI state updates to ~16 Hz (60 ms) so Compose LazyColumn scrolling never stalls!
                         if (genCount == 1 || (nowNs - lastUiEmitNs) >= 60_000_000L) {
                             lastUiEmitNs = nowNs
                             val cleanedText = stripThinkTags(rawBuilder.toString())
-                            val decodeElapsedSec = ((nowNs - firstTokenAtNs) / 1e9).coerceAtLeast(0.005)
-                            val tps = genCount / decodeElapsedSec
-                            val avgHop = if (hopCount > 0) hopSumMs / hopCount else latestHopMs
 
                             val liveNodeCount = _state.value.nodes.count {
                                 it.connectionState == NodeConnectionState.READY || it.connectionState == NodeConnectionState.PROCESSING
@@ -1498,7 +1927,7 @@ class PrimaryClusterCoordinator(
                             val sample = PerformanceSample(
                                 timestampMs = System.currentTimeMillis(),
                                 tokensPerSecond = tps,
-                                hopLatencyMs = latestHopMs,
+                                hopLatencyMs = 0.0,
                                 computeLatencyMs = (1000.0 / tps.coerceAtLeast(0.5))
                             )
 
@@ -1511,7 +1940,7 @@ class PrimaryClusterCoordinator(
                                                 isStreaming = true,
                                                 tokensGenerated = genCount,
                                                 tokensPerSecond = tps,
-                                                avgHopLatencyMs = avgHop,
+                                                avgHopLatencyMs = 0.0,
                                                 participatingNodes = liveNodeCount
                                             )
                                         } else m
@@ -1519,19 +1948,42 @@ class PrimaryClusterCoordinator(
                                     perfHistory = if (genCount % 4 == 0) (s.perfHistory + sample).takeLast(48) else s.perfHistory,
                                     health = s.health.copy(
                                         currentTps = tps,
-                                        lastHopLatencyMs = latestHopMs,
+                                        lastHopLatencyMs = 0.0,
                                         kvCachedTokens = kvUsed,
-                                        kvMaxTokens = settings.maxContextTokens.coerceAtLeast(2048),
+                                        kvMaxTokens = settings.maxContextTokens,
                                         thermalCooldownMs = thermalCooldownMs
                                     )
                                 )
                             }
                         }
+
+                        // Stream live generation progress (~4 Hz) asynchronously to connected Workers
+                        if (orderedWorkers.isNotEmpty() && (genCount == 1 || (nowNs - lastWorkerSyncNs) >= 250_000_000L)) {
+                            lastWorkerSyncNs = nowNs
+                            val liveNodeCount = _state.value.nodes.count {
+                                it.connectionState == NodeConnectionState.READY || it.connectionState == NodeConnectionState.PROCESSING
+                            }.coerceAtLeast(1)
+                            broadcastInferenceStatusToWorkers(
+                                workers = orderedWorkers,
+                                status = ControlMessage.InferenceStatusSync(
+                                    isGenerating = true,
+                                    phase = "DECODING",
+                                    modelName = model.modelName,
+                                    turnTokensGenerated = genCount,
+                                    totalTokensProcessed = primaryTokensProcessed,
+                                    currentTps = tps,
+                                    avgStepMs = (1000.0 / tps.coerceAtLeast(0.1)),
+                                    kvCachedTokens = kvUsed,
+                                    kvMaxTokens = settings.maxContextTokens,
+                                    activeNodes = liveNodeCount
+                                )
+                            )
+                        }
                         true
                     }
 
-                    ringPulseChannel.close()
-                    ringSyncJob?.join()
+                    val nativeErr = if (llamaStats.success) "" else NativeInferenceBridge.getLastRealLlamaError()
+                    val isRpcFailure = !llamaStats.success && nativeErr.contains("RPC_WORKER_FAILED", ignoreCase = true)
 
                     val finalText = stripThinkTags(rawBuilder.toString()).trim()
                     val totalDecodeSec = if (firstTokenAtNs > 0L) {
@@ -1540,20 +1992,43 @@ class PrimaryClusterCoordinator(
                     val finalTps = llamaStats.generatedTokens / totalDecodeSec
                     val prefillSec = (llamaStats.ttftMs / 1000.0).coerceAtLeast(0.005)
                     val prefillTps = (llamaStats.promptTokens - llamaStats.kvCacheHitTokens).coerceAtLeast(1) / prefillSec
-                    val avgHop = if (hopCount > 0) hopSumMs / hopCount else latestHopMs
 
                     val finalParticipatingNodes = _state.value.nodes.count {
                         it.connectionState == NodeConnectionState.READY || it.connectionState == NodeConnectionState.PROCESSING
                     }.coerceAtLeast(1)
 
+                    setActiveWorkersConnectionState(orderedWorkerIds, NodeConnectionState.READY)
+                    broadcastInferenceStatusToWorkers(
+                        workers = orderedWorkers,
+                        status = ControlMessage.InferenceStatusSync(
+                            isGenerating = false,
+                            phase = "IDLE",
+                            modelName = model.modelName,
+                            turnTokensGenerated = llamaStats.generatedTokens,
+                            totalTokensProcessed = primaryTokensProcessed,
+                            currentTps = finalTps,
+                            avgStepMs = if (finalTps > 0.0) (1000.0 / finalTps) else 0.0,
+                            kvCachedTokens = llamaStats.promptTokens + llamaStats.generatedTokens,
+                            kvMaxTokens = settings.maxContextTokens,
+                            activeNodes = finalParticipatingNodes
+                        )
+                    )
+
                     updateChatMessage(assistantMsgId) {
                         it.copy(
-                            text = finalText.ifBlank { if (llamaStats.success) "(Empty response)" else "[Model error]" },
+                            text = when {
+                                isRpcFailure && finalText.isNotBlank() ->
+                                    "$finalText\n\n[Generation paused: remote worker RPC link lost]"
+                                isRpcFailure -> "[Generation paused: remote worker RPC link lost]"
+                                else -> finalText.ifBlank {
+                                    if (llamaStats.success) "(Empty response)" else "[Model error: ${nativeErr.ifBlank { "unknown" }}]"
+                                }
+                            },
                             isStreaming = false,
                             tokensGenerated = llamaStats.generatedTokens,
                             tokensPerSecond = finalTps,
                             ttftMs = llamaStats.ttftMs,
-                            avgHopLatencyMs = avgHop,
+                            avgHopLatencyMs = 0.0,
                             participatingNodes = finalParticipatingNodes,
                             kvCacheHitTokens = llamaStats.kvCacheHitTokens
                         )
@@ -1561,9 +2036,12 @@ class PrimaryClusterCoordinator(
 
                     _state.update {
                         it.copy(
-                            stage = ClusterStage.READY,
+                            stage = if (llamaStats.success) ClusterStage.READY else ClusterStage.ERROR,
                             isGenerating = false,
                             activePipelineHopIndex = -1,
+                            statusBanner = if (isRpcFailure) {
+                                "Worker RPC link failed — paused prompt for cluster recovery"
+                            } else it.statusBanner,
                             health = it.health.copy(
                                 currentTps = finalTps,
                                 prefillTps = prefillTps,
@@ -1571,7 +2049,7 @@ class PrimaryClusterCoordinator(
                             )
                         )
                     }
-                    interruptedPrompt = null
+                    interruptedPrompt = if (isRpcFailure) cleanPrompt else null
                     persistCoordinatorProgress()
                     reconcileDeferredTopologyIfNeeded()
                     return@launch
@@ -1726,6 +2204,20 @@ class PrimaryClusterCoordinator(
                 reconcileDeferredTopologyIfNeeded()
             } catch (e: Exception) {
                 interruptedPrompt = cleanPrompt
+                val workerIds = workerLinks.keys.toSet()
+                setActiveWorkersConnectionState(workerIds, NodeConnectionState.READY)
+                broadcastInferenceStatusToWorkers(
+                    workers = workerLinks.values.toList(),
+                    status = ControlMessage.InferenceStatusSync(
+                        isGenerating = false,
+                        phase = "IDLE",
+                        modelName = model.modelName,
+                        totalTokensProcessed = primaryTokensProcessed,
+                        currentTps = _state.value.health.currentTps,
+                        kvCachedTokens = _state.value.health.kvCachedTokens,
+                        kvMaxTokens = settings.maxContextTokens
+                    )
+                )
                 updateChatMessage(assistantMsgId) {
                     val partial = it.text.ifBlank { "" }
                     it.copy(
@@ -1816,24 +2308,35 @@ class PrimaryClusterCoordinator(
                 )
                 updateWorkerTelemetry(primaryNodeId, primaryTel)
 
-                // 2. Ping every Worker on Control Port A (12s DTIM-tolerant grace window for background/screen-off Wi-Fi)
+                // 2. Ping every Worker concurrently with bounded write timeout so 1 stalled peer cannot block others
                 for ((nodeId, link) in workerLinks.entries.toList()) {
                     val elapsedSincePong = now - link.lastPongAtMs
                     if (elapsedSincePong > 12_000L && link.missedHeartbeats >= 10) {
                         handleWorkerDisconnected(nodeId, link, "Missed heartbeats (awaiting auto-reconnect)")
                         continue
                     }
-                    try {
-                        link.missedHeartbeats++
-                        link.sendControl(
-                            ControlMessage.HeartbeatPing(
-                                sequence = seq,
-                                sentAtMs = now,
-                                thermalCooldownMs = thermalCooldownMs
-                            )
-                        )
-                    } catch (_: Exception) {
-                        handleWorkerDisconnected(nodeId, link, "Heartbeat write failed (awaiting auto-reconnect)")
+                    launch {
+                        val sentOk = try {
+                            link.missedHeartbeats++
+                            withTimeoutOrNull(2500L) {
+                                link.sendControl(
+                                    ControlMessage.HeartbeatPing(
+                                        sequence = seq,
+                                        sentAtMs = now,
+                                        thermalCooldownMs = thermalCooldownMs,
+                                        isGenerating = _state.value.isGenerating,
+                                        kvCachedTokens = _state.value.health.kvCachedTokens,
+                                        kvMaxTokens = _state.value.settings.maxContextTokens
+                                    )
+                                )
+                                true
+                            } == true
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!sentOk) {
+                            handleWorkerDisconnected(nodeId, link, "Heartbeat write failed or timed out (awaiting auto-reconnect)")
+                        }
                     }
                 }
 
@@ -1920,6 +2423,7 @@ class PrimaryClusterCoordinator(
         }
 
         thermalCooldownMs = requiredCooldown
+        NativeInferenceBridge.setRealLlamaThermalCooldown(requiredCooldown)
 
         _state.update { s ->
             // Preserve disconnect/recovery and latency-guard alerts alongside fresh thermal/battery alerts
@@ -1945,10 +2449,13 @@ class PrimaryClusterCoordinator(
         val priorNode = deviceRegistry.getNode(nodeId)
         val wasIdleStandby = priorNode?.participationMode == NodeParticipationMode.IDLE_STANDBY
 
-        // Only pause inference if an ACTIVE worker dropped during synthetic ring-only mode;
-        // real llama.cpp finishes cleanly without corrupting generated text while worker auto-reconnects
-        if (!wasIdleStandby && _state.value.isGenerating && _state.value.selectedModel?.isDemoSynthetic == true) {
+        // Abort active inference when a participating worker drops during either distributed RPC or synthetic ring mode.
+        if (!wasIdleStandby && _state.value.isGenerating) {
+            if (hasActiveLlamaBackbone) {
+                NativeInferenceBridge.abortRealLlama()
+            }
             inferenceJob?.cancel()
+            _state.update { it.copy(isGenerating = false) }
         }
 
         val affectedName = link.deviceName
@@ -2059,7 +2566,7 @@ class PrimaryClusterCoordinator(
                             statusBanner = "Shifted 2 transformer layers off overheating device"
                         )
                     }
-                    distributeAndInitializeCluster(isFailover = true)
+                    distributeAndInitializeCluster(isFailover = true, overrideAssignments = shifted)
                 }
 
                 AlertActionType.ACTIVATE_IDLE_NODE -> {
@@ -2385,6 +2892,9 @@ class PrimaryClusterCoordinator(
     fun onCriticalMemoryPressure() {
         scope.launch {
             val reduced = (_state.value.settings.maxContextTokens / 2).coerceAtLeast(512)
+            if (hasActiveLlamaBackbone) {
+                NativeInferenceBridge.shrinkRealLlamaKvCache(reduced)
+            }
             if (primaryNativeHandle > 0L) {
                 NativeInferenceBridge.shrinkKvCache(primaryNativeHandle, reduced)
             }
@@ -2444,8 +2954,13 @@ class PrimaryClusterCoordinator(
             val active = s.nodes.filter { it.isActiveParticipant }.ifEmpty { online.take(1) }
             val measuredMap = active.filter { it.measuredLayerExecMs > 0.05 }.associate { it.nodeId to it.measuredLayerExecMs }
             val plan = if (active.isNotEmpty()) {
+                val liveCaps = active.map { node ->
+                    val liveAvail = node.telemetry?.availableRamBytes?.takeIf { ram -> ram > 0L }
+                        ?: node.capability.availableRamBytes
+                    node.capability.copy(availableRamBytes = liveAvail)
+                }
                 ShardPlanner.computePlan(
-                    nodes = active.map { it.capability },
+                    nodes = liveCaps,
                     model = model,
                     requestedContextTokens = s.settings.maxContextTokens,
                     maxDevices = s.clusterConfig.maxDevices,
@@ -2475,7 +2990,7 @@ class PrimaryClusterCoordinator(
      */
     suspend fun switchModelLive(model: GgufModelMetadata): Boolean = withContext(Dispatchers.IO) {
         if (_state.value.isGenerating) {
-            stopGeneration()
+            stopGenerationAndAwait()
         }
         savedTopologyAssignments = emptyList()
         selectModel(model)
@@ -2592,9 +3107,82 @@ class PrimaryClusterCoordinator(
         _state.update { it.copy(settings = transform(it.settings)) }
     }
 
+    private fun broadcastInferenceStatusToWorkers(
+        workers: List<WorkerLink>,
+        status: ControlMessage.InferenceStatusSync
+    ) {
+        if (workers.isEmpty()) return
+        scope.launch {
+            for (link in workers) {
+                launch {
+                    runCatching {
+                        withTimeoutOrNull(1200L) {
+                            link.sendControl(status)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setActiveWorkersConnectionState(workerIds: Set<String>, targetState: NodeConnectionState) {
+        if (workerIds.isEmpty()) return
+        for (id in workerIds) {
+            updateNodeState(id) { node ->
+                if (node.isOnline && node.isActiveParticipant &&
+                    (node.connectionState == NodeConnectionState.READY || node.connectionState == NodeConnectionState.PROCESSING)
+                ) {
+                    node.copy(connectionState = targetState)
+                } else {
+                    node
+                }
+            }
+        }
+    }
+
     fun stopGeneration() {
         NativeInferenceBridge.abortRealLlama()
         inferenceJob?.cancel()
+        val s = _state.value
+        setActiveWorkersConnectionState(workerLinks.keys.toSet(), NodeConnectionState.READY)
+        broadcastInferenceStatusToWorkers(
+            workers = workerLinks.values.toList(),
+            status = ControlMessage.InferenceStatusSync(
+                isGenerating = false,
+                phase = "IDLE",
+                modelName = s.selectedModel?.modelName.orEmpty(),
+                totalTokensProcessed = primaryTokensProcessed,
+                currentTps = s.health.currentTps,
+                kvCachedTokens = s.health.kvCachedTokens,
+                kvMaxTokens = s.settings.maxContextTokens
+            )
+        )
+        _state.update {
+            it.copy(
+                isGenerating = false,
+                stage = ClusterStage.READY,
+                activePipelineHopIndex = -1
+            )
+        }
+    }
+
+    private suspend fun stopGenerationAndAwait() {
+        NativeInferenceBridge.abortRealLlama()
+        inferenceJob?.cancelAndJoin()
+        val s = _state.value
+        setActiveWorkersConnectionState(workerLinks.keys.toSet(), NodeConnectionState.READY)
+        broadcastInferenceStatusToWorkers(
+            workers = workerLinks.values.toList(),
+            status = ControlMessage.InferenceStatusSync(
+                isGenerating = false,
+                phase = "IDLE",
+                modelName = s.selectedModel?.modelName.orEmpty(),
+                totalTokensProcessed = primaryTokensProcessed,
+                currentTps = s.health.currentTps,
+                kvCachedTokens = s.health.kvCachedTokens,
+                kvMaxTokens = s.settings.maxContextTokens
+            )
+        )
         _state.update {
             it.copy(
                 isGenerating = false,
@@ -2657,6 +3245,14 @@ class PrimaryClusterCoordinator(
         inferenceJob?.cancel()
         watchdogJob?.cancel()
         acceptJob?.cancel()
+        unregisterPrimaryNetworkCallback()
+
+        // Release native llama.cpp & RPC buffers before closing mTLS proxy tunnels cleanly.
+        val h = primaryNativeHandle
+        primaryNativeHandle = -1L
+        hasActiveLlamaBackbone = false
+        if (h > 0L) NativeInferenceBridge.unloadShard(h)
+        NativeInferenceBridge.unloadRealLlamaModel()
 
         for (link in workerLinks.values) {
             link.closeAll()
@@ -2672,15 +3268,49 @@ class PrimaryClusterCoordinator(
         controlServer = null
         wifiManager.shutdown()
 
-        val h = primaryNativeHandle
-        primaryNativeHandle = -1L
-        hasActiveLlamaBackbone = false
-        if (h > 0L) NativeInferenceBridge.unloadShard(h)
-        NativeInferenceBridge.unloadRealLlamaModel()
-
         conversationTokens.clear()
         deviceRegistry.clear()
         _state.value = CoordinatorUiState()
+    }
+
+    private fun registerPrimaryNetworkCallback() {
+        if (networkCallbackRegistered) return
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            cm.registerNetworkCallback(req, primaryNetworkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterPrimaryNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(primaryNetworkCallback)
+        }
+        networkCallbackRegistered = false
+    }
+
+    private fun refreshPrimaryBindIpOnNetworkChange() {
+        val cur = _state.value
+        if (cur.isLoopbackTestbed || cur.stage == ClusterStage.IDLE) return
+        val bindInfo = NetworkInterfaceBinder.selectPrivateBindAddress(preferLoopback = false)
+        if (bindInfo.isLoopback) return
+        val freshIp = bindInfo.address.hostAddress ?: return
+        _state.update { s ->
+            val payload = s.pairingPayload ?: return@update s
+            if (payload.primaryHost == freshIp) return@update s
+            s.copy(
+                pairingPayload = payload.copy(primaryHost = freshIp),
+                health = s.health.copy(boundInterface = bindInfo.interfaceName),
+                statusBanner = if (s.stage == ClusterStage.PAIRING) {
+                    "Cluster ${s.clusterId} active on $freshIp — scan QR or enter PIN ${payload.pin} on Supporting phones (up to ${s.clusterConfig.maxDevices} devices)"
+                } else s.statusBanner
+            )
+        }
     }
 
     fun destroy() {

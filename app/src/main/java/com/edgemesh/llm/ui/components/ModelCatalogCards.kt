@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -149,135 +150,151 @@ fun ModelCatalogOptionCard(
 
     Surface(
         onClick = onSelect,
-        color = if (isSelected) tokens.meshGreenDim.copy(alpha = 0.35f) else tokens.surfaceElevated,
-        shape = RoundedCornerShape(14.dp),
+        color = if (isSelected) tokens.surfaceElevated else tokens.surfaceCard,
+        shape = RoundedCornerShape(16.dp),
         border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) tokens.meshGreen else tokens.borderSubtle
+            width = if (isSelected) 1.dp else 0.5.dp,
+            color = if (isSelected) tokens.textPrimary.copy(alpha = 0.65f) else tokens.borderSubtle
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Row 1: Full-width Model Name + compact file size (never squashes title to "Ge...")
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = "Active",
-                                tint = tokens.meshGreen,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        } else if (model.isDownloaded) {
-                            Icon(
-                                imageVector = Icons.Rounded.DownloadDone,
-                                contentDescription = "Downloaded",
-                                tint = tokens.pipelineCyan,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Text(
-                            text = model.modelName,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = tokens.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Active",
+                            tint = tokens.meshGreen,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    } else if (model.isDownloaded) {
+                        Icon(
+                            imageVector = Icons.Rounded.DownloadDone,
+                            contentDescription = "Downloaded",
+                            tint = tokens.textPrimary,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
-                    if (model.familyLabel.isNotBlank()) {
-                        Text(
-                            text = model.familyLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.pipelineCyan,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = model.modelName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = sizeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = tokens.textMuted,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            // Row 2: Family label + compact fit & download status pills
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (model.familyLabel.isNotBlank()) {
+                    Text(
+                        text = model.familyLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
                 }
 
-                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = precomputedFit.badgeLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = fitColor,
-                        maxLines = 1,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(fitColor.copy(alpha = 0.14f))
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                    val dlBadgeText = when {
-                        model.isDownloaded -> "Ready Offline • $sizeLabel"
-                        isDownloadingNow -> "Downloading ${(downloadProgress.progressFraction * 100).toInt()}%"
-                        isVerifyingNow -> "Verifying GGUF…"
-                        dlStatus == DownloadStatus.PAUSED -> "Paused ${(downloadProgress.progressFraction * 100).toInt()}%"
-                        dlStatus == DownloadStatus.FAILED -> "Retry • $sizeLabel"
-                        else -> "Cloud Download • $sizeLabel"
-                    }
-                    val dlBadgeColor = when {
-                        model.isDownloaded -> tokens.meshGreen
-                        isDownloadingNow || isVerifyingNow -> tokens.pipelineCyan
-                        dlStatus == DownloadStatus.FAILED -> tokens.faultRed
-                        else -> tokens.thermalAmber
-                    }
-                    Text(
-                        text = dlBadgeText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = dlBadgeColor,
-                        maxLines = 1
-                    )
+                Text(
+                    text = precomputedFit.badgeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = fitColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(fitColor.copy(alpha = 0.14f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+
+                val dlBadgeText = when {
+                    model.isDownloaded -> "Offline"
+                    isDownloadingNow -> "${(downloadProgress.progressFraction * 100).toInt()}%"
+                    isVerifyingNow -> "Verifying"
+                    dlStatus == DownloadStatus.PAUSED -> "Paused ${(downloadProgress.progressFraction * 100).toInt()}%"
+                    dlStatus == DownloadStatus.FAILED -> "Retry"
+                    else -> "Cloud"
                 }
+                val dlBadgeColor = when {
+                    model.isDownloaded -> tokens.meshGreen
+                    isDownloadingNow || isVerifyingNow -> tokens.pipelineCyan
+                    dlStatus == DownloadStatus.FAILED -> tokens.faultRed
+                    else -> tokens.textSecondary
+                }
+                Text(
+                    text = dlBadgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = dlBadgeColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(tokens.surfaceChrome)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
             }
 
             if (model.summaryDescription.isNotBlank()) {
                 Text(
                     text = model.summaryDescription,
                     style = MaterialTheme.typography.bodySmall,
-                    color = tokens.textMuted,
+                    color = tokens.textSecondary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            // Single-pass monospace spec banner
+            // Quiet monospace spec strip
             Text(
                 text = specLine,
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
-                color = tokens.textPrimary,
+                color = tokens.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xFF09101E))
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(tokens.surfaceChrome)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             )
 
             Text(
-                text = capsLine,
+                text = "$capsLine  ·  $attachLine",
                 style = MaterialTheme.typography.labelSmall,
-                color = if (model.supportsVisionImages) tokens.pipelineCyan else tokens.workerViolet,
+                color = tokens.textMuted,
                 maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            Text(
-                text = attachLine,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (model.supportsVisionImages) tokens.meshGreen else tokens.textMuted,
-                maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
 
@@ -290,23 +307,24 @@ fun ModelCatalogOptionCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 2.dp)
-                        .height(6.dp),
-                    color = tokens.pipelineCyan,
-                    trackColor = Color(0xFF09101E)
+                        .height(5.dp)
+                        .clip(CircleShape),
+                    color = tokens.primaryAction,
+                    trackColor = tokens.surfaceChrome
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val dlStr = ShardPlanner.formatGb(dl.bytesDownloaded)
                     val totStr = if (dl.totalBytes > 0L) ShardPlanner.formatGb(dl.totalBytes) else sizeLabel
-                    val speedStr = if (isVerifyingNow) "Checking GGUF magic…" else ModelDownloadManager.formatSpeed(dl.speedBytesPerSec)
+                    val speedStr = if (isVerifyingNow) "Checking GGUF…" else ModelDownloadManager.formatSpeed(dl.speedBytesPerSec)
                     Text(
-                        text = "$dlStr / $totStr • $speedStr",
+                        text = "$dlStr / $totStr · $speedStr",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = tokens.pipelineCyan,
+                        color = tokens.textSecondary,
                         modifier = Modifier.weight(1f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -314,18 +332,17 @@ fun ModelCatalogOptionCard(
                     if (!isVerifyingNow && onPauseClick != null) {
                         OutlinedButton(
                             onClick = onPauseClick,
-                            modifier = Modifier.height(32.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp),
-                            border = BorderStroke(1.dp, tokens.borderStrong),
-                            shape = RoundedCornerShape(8.dp)
+                            modifier = Modifier.heightIn(min = 34.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            border = BorderStroke(0.5.dp, tokens.borderStrong),
+                            shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Rounded.Pause, contentDescription = "Pause", tint = tokens.thermalAmber, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Rounded.Pause, contentDescription = "Pause", tint = tokens.textPrimary, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Pause", style = MaterialTheme.typography.labelSmall, color = tokens.textPrimary)
+                            Text("Pause", style = MaterialTheme.typography.labelSmall, color = tokens.textPrimary, softWrap = false)
                         }
                     }
                     if (!isVerifyingNow && onCancelClick != null) {
-                        Spacer(Modifier.width(6.dp))
                         IconButton(onClick = onCancelClick, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Rounded.Close, contentDescription = "Cancel Download", tint = tokens.faultRed, modifier = Modifier.size(16.dp))
                         }
@@ -348,34 +365,36 @@ fun ModelCatalogOptionCard(
                     if (onDownloadClick != null) {
                         Button(
                             onClick = onDownloadClick,
-                            modifier = Modifier.weight(1f).height(38.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.pipelineCyan,
-                                contentColor = Color(0xFF082F49)
+                                containerColor = tokens.primaryAction,
+                                contentColor = tokens.onPrimaryAction
                             ),
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(20.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                         ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = if (dl.bytesDownloaded > 0L) {
-                                    "Resume Download (${ShardPlanner.formatGb(dl.bytesDownloaded)})"
+                                    "Resume (${ShardPlanner.formatGb(dl.bytesDownloaded)})"
                                 } else {
-                                    "Retry Download ($sizeLabel)"
+                                    "Retry ($sizeLabel)"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
                     }
                     if (onCancelClick != null) {
                         OutlinedButton(
                             onClick = onCancelClick,
-                            modifier = Modifier.height(38.dp),
-                            border = BorderStroke(1.dp, tokens.faultRed.copy(alpha = 0.6f)),
-                            shape = RoundedCornerShape(10.dp)
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            border = BorderStroke(0.5.dp, tokens.faultRed.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(20.dp)
                         ) {
-                            Text("Discard", style = MaterialTheme.typography.labelSmall, color = tokens.faultRed)
+                            Text("Discard", style = MaterialTheme.typography.labelSmall, color = tokens.faultRed, softWrap = false)
                         }
                     }
                 }
@@ -385,12 +404,13 @@ fun ModelCatalogOptionCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 2.dp)
-                        .height(40.dp),
+                        .heightIn(min = 42.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = tokens.pipelineCyan,
-                        contentColor = Color(0xFF082F49)
+                        containerColor = tokens.primaryAction,
+                        contentColor = tokens.onPrimaryAction
                     ),
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(22.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
                 ) {
                     Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(8.dp))
@@ -398,10 +418,12 @@ fun ModelCatalogOptionCard(
                         text = if (switchButtonLabel != null) {
                             "Download & Activate ($sizeLabel)"
                         } else {
-                            "Download Model ($sizeLabel)"
+                            "Download ($sizeLabel)"
                         },
                         style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             } else if (model.isDownloaded && (switchButtonLabel != null || (!isSelected && onDeleteDownloadedClick != null))) {
@@ -413,18 +435,21 @@ fun ModelCatalogOptionCard(
                     if (switchButtonLabel != null && onSwitchClick != null) {
                         Button(
                             onClick = onSwitchClick,
-                            modifier = Modifier.weight(1f).height(40.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 42.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isSelected) tokens.surfaceCard else tokens.meshGreen,
-                                contentColor = if (isSelected) tokens.meshGreen else Color(0xFF052E16)
+                                containerColor = if (isSelected) tokens.surfaceChrome else tokens.primaryAction,
+                                contentColor = if (isSelected) tokens.meshGreen else tokens.onPrimaryAction
                             ),
-                            border = if (isSelected) BorderStroke(1.dp, tokens.meshGreen) else null,
-                            shape = RoundedCornerShape(10.dp)
+                            border = if (isSelected) BorderStroke(0.5.dp, tokens.meshGreen.copy(alpha = 0.6f)) else null,
+                            shape = RoundedCornerShape(22.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                         ) {
                             Text(
-                                text = if (isSelected) "Currently Active on Cluster" else switchButtonLabel,
+                                text = if (isSelected) "Active on Cluster" else switchButtonLabel,
                                 style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     } else {
@@ -434,14 +459,14 @@ fun ModelCatalogOptionCard(
                     if (!isSelected && onDeleteDownloadedClick != null) {
                         OutlinedButton(
                             onClick = onDeleteDownloadedClick,
-                            modifier = Modifier.height(40.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp),
-                            border = BorderStroke(1.dp, tokens.borderStrong),
-                            shape = RoundedCornerShape(10.dp)
+                            modifier = Modifier.heightIn(min = 42.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            border = BorderStroke(0.5.dp, tokens.borderStrong),
+                            shape = RoundedCornerShape(22.dp)
                         ) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete local weights", tint = tokens.faultRed, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Free", style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
+                            Text("Free", style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary, softWrap = false)
                         }
                     }
                 }
@@ -519,11 +544,11 @@ fun ModelSwitcherSheet(
                             fontWeight = FontWeight.Bold,
                             color = tokens.textPrimary
                         )
-                        val freeDiskStr = if (freeStorageBytes > 0L) " • ${ShardPlanner.formatGb(freeStorageBytes)} free" else ""
+                        val freeDiskStr = if (freeStorageBytes > 0L) " · ${ShardPlanner.formatGb(freeStorageBytes)} free" else ""
                         Text(
-                            text = "${snapshotNodes.size} phone(s) • ${ShardPlanner.formatGb(totalClusterRam)} RAM$freeDiskStr",
+                            text = "${snapshotNodes.size} phone(s) · ${ShardPlanner.formatGb(totalClusterRam)} RAM$freeDiskStr",
                             style = MaterialTheme.typography.labelSmall,
-                            color = tokens.pipelineCyan
+                            color = tokens.textMuted
                         )
                     }
                 }
@@ -535,26 +560,26 @@ fun ModelSwitcherSheet(
                 ) {
                     OutlinedButton(
                         onClick = { showCustomUrlDialog = true },
-                        modifier = Modifier.weight(1f).height(40.dp),
-                        border = BorderStroke(1.dp, tokens.pipelineCyan.copy(alpha = 0.7f)),
-                        shape = RoundedCornerShape(10.dp)
+                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                        border = BorderStroke(0.5.dp, tokens.borderStrong),
+                        shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Rounded.Link, contentDescription = null, tint = tokens.pipelineCyan, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.Link, contentDescription = null, tint = tokens.textPrimary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Download URL", style = MaterialTheme.typography.labelMedium, color = tokens.pipelineCyan)
+                        Text("Download URL", style = MaterialTheme.typography.labelMedium, color = tokens.textPrimary, maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = {
                             onDismiss()
                             onImportGguf()
                         },
-                        modifier = Modifier.weight(1f).height(40.dp),
-                        border = BorderStroke(1.dp, tokens.borderStrong),
-                        shape = RoundedCornerShape(10.dp)
+                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                        border = BorderStroke(0.5.dp, tokens.borderStrong),
+                        shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = tokens.meshGreen, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = tokens.textPrimary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Import .gguf", style = MaterialTheme.typography.labelMedium, color = tokens.textPrimary)
+                        Text("Import .gguf", style = MaterialTheme.typography.labelMedium, color = tokens.textPrimary, maxLines = 1)
                     }
                 }
 
@@ -569,10 +594,16 @@ fun ModelSwitcherSheet(
                             onClick = { selectedFilter = cat },
                             label = { Text(cat, style = MaterialTheme.typography.labelMedium) },
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = tokens.meshGreenDim,
-                                selectedLabelColor = tokens.meshGreen,
+                                selectedContainerColor = tokens.primaryAction,
+                                selectedLabelColor = tokens.onPrimaryAction,
                                 containerColor = tokens.surfaceElevated,
-                                labelColor = tokens.textPrimary
+                                labelColor = tokens.textSecondary
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = active,
+                                borderColor = tokens.borderSubtle,
+                                selectedBorderColor = Color.Transparent
                             )
                         )
                     }
@@ -580,8 +611,8 @@ fun ModelSwitcherSheet(
 
                 if (isSwitching) {
                     LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth().height(4.dp),
-                        color = tokens.meshGreen,
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
+                        color = tokens.primaryAction,
                         trackColor = tokens.surfaceElevated
                     )
                 }
@@ -632,7 +663,7 @@ fun ModelSwitcherSheet(
                         onDeleteDownloadedClick = {
                             onDeleteDownloadedModel(model)
                         },
-                        switchButtonLabel = "Switch & Redistribute (${snapshotNodes.size.coerceAtLeast(1)} Phone${if (snapshotNodes.size == 1) "" else "s"})",
+                        switchButtonLabel = "Use Model (${snapshotNodes.size.coerceAtLeast(1)} Phone${if (snapshotNodes.size == 1) "" else "s"})",
                         onSwitchClick = {
                             if (!isCurrent) {
                                 onSwitchModel(model)
@@ -671,11 +702,11 @@ fun DownloadCustomModelDialog(
     var tokenInput by rememberSaveable { mutableStateOf("") }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = tokens.pipelineCyan,
+        focusedBorderColor = tokens.primaryAction,
         unfocusedBorderColor = tokens.borderStrong,
         focusedTextColor = tokens.textPrimary,
         unfocusedTextColor = tokens.textPrimary,
-        focusedLabelColor = tokens.pipelineCyan,
+        focusedLabelColor = tokens.textPrimary,
         unfocusedLabelColor = tokens.textMuted
     )
 
@@ -684,8 +715,8 @@ fun DownloadCustomModelDialog(
         containerColor = tokens.surfaceCard,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.CloudDownload, contentDescription = null, tint = tokens.pipelineCyan)
-                Text("Download GGUF Model URL", color = tokens.textPrimary)
+                Icon(Icons.Rounded.CloudDownload, contentDescription = null, tint = tokens.textPrimary)
+                Text("Download GGUF URL", color = tokens.textPrimary)
             }
         },
         text = {
@@ -735,11 +766,12 @@ fun DownloadCustomModelDialog(
                 },
                 enabled = urlInput.trim().startsWith("https://", ignoreCase = true),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = tokens.meshGreen,
-                    contentColor = Color(0xFF052E16)
-                )
+                    containerColor = tokens.primaryAction,
+                    contentColor = tokens.onPrimaryAction
+                ),
+                shape = RoundedCornerShape(20.dp)
             ) {
-                Text("Download", fontWeight = FontWeight.Bold)
+                Text("Download", fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {
@@ -785,27 +817,26 @@ fun AttachmentPickerSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = tokens.meshGreen)
+                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = tokens.textPrimary)
                 Column {
                     Text(
                         text = "Attach File to Prompt",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = tokens.textPrimary
                     )
                     Text(
-                        text = "Active Model: ${selectedModel?.modelName ?: "None"} • Processed 100% offline",
+                        text = "${selectedModel?.modelName ?: "None"} · 100% offline",
                         style = MaterialTheme.typography.labelSmall,
-                        color = tokens.pipelineCyan
+                        color = tokens.textMuted
                     )
                 }
             }
 
             if (selectedModel != null && !selectedModel.supportsAnyAttachments) {
                 Surface(
-                    color = tokens.thermalAmber.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, tokens.thermalAmber)
+                    color = tokens.thermalAmberDim,
+                    shape = RoundedCornerShape(12.dp)
                 ) {
                     Row(
                         modifier = Modifier.padding(12.dp),
@@ -850,10 +881,10 @@ fun AttachmentPickerSheet(
                         }
                     },
                     enabled = enabled,
-                    color = if (enabled) tokens.surfaceElevated else Color(0xFF0A101D),
-                    shape = RoundedCornerShape(12.dp),
+                    color = if (enabled) tokens.surfaceElevated else tokens.surfaceChrome,
+                    shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(
-                        1.dp,
+                        0.5.dp,
                         if (enabled) tokens.borderStrong else tokens.borderSubtle.copy(alpha = 0.4f)
                     ),
                     modifier = Modifier.fillMaxWidth()
@@ -873,7 +904,7 @@ fun AttachmentPickerSheet(
                             Icon(
                                 imageVector = if (enabled) icon else Icons.Rounded.Lock,
                                 contentDescription = null,
-                                tint = if (enabled) tokens.meshGreen else tokens.textMuted.copy(alpha = 0.5f),
+                                tint = if (enabled) tokens.textPrimary else tokens.textMuted.copy(alpha = 0.5f),
                                 modifier = Modifier.size(22.dp)
                             )
                             Column {
@@ -886,12 +917,12 @@ fun AttachmentPickerSheet(
                                     text = if (enabled) {
                                         "Supported: ${category.formatsLabel}"
                                     } else if (category == AttachmentCategory.IMAGE) {
-                                        "Disabled — ${selectedModel?.modelName ?: "Active model"} lacks Vision input"
+                                        "Disabled — ${selectedModel?.modelName ?: "Active model"} lacks Vision"
                                     } else {
                                         "Disabled for ${selectedModel?.modelName ?: "this model"}"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (enabled) tokens.pipelineCyan else tokens.thermalAmber.copy(alpha = 0.85f)
+                                    color = if (enabled) tokens.textMuted else tokens.thermalAmber.copy(alpha = 0.85f)
                                 )
                             }
                         }
@@ -902,10 +933,10 @@ fun AttachmentPickerSheet(
                                     onDismiss()
                                     onQuickSwitchToVisionModel(visionCandidate)
                                 },
-                                border = BorderStroke(1.dp, tokens.pipelineCyan),
-                                shape = RoundedCornerShape(8.dp)
+                                border = BorderStroke(0.5.dp, tokens.borderStrong),
+                                shape = RoundedCornerShape(10.dp)
                             ) {
-                                Text("Enable Vision", style = MaterialTheme.typography.labelSmall, color = tokens.pipelineCyan)
+                                Text("Enable Vision", style = MaterialTheme.typography.labelSmall, color = tokens.textPrimary)
                             }
                         }
                     }
@@ -933,9 +964,9 @@ fun StagedAttachmentsBar(
     ) {
         attachments.forEach { att ->
             Surface(
-                color = tokens.surfaceElevated,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, tokens.pipelineCyan.copy(alpha = 0.5f))
+                color = tokens.surfaceCard,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(0.5.dp, tokens.borderStrong)
             ) {
                 Row(
                     modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
@@ -950,7 +981,7 @@ fun StagedAttachmentsBar(
                             AttachmentCategory.DOCUMENT -> Icons.Rounded.Description
                         },
                         contentDescription = null,
-                        tint = tokens.meshGreen,
+                        tint = tokens.textPrimary,
                         modifier = Modifier.size(16.dp)
                     )
                     Column {
@@ -964,7 +995,7 @@ fun StagedAttachmentsBar(
                         Text(
                             text = att.summaryLabel,
                             style = MaterialTheme.typography.labelSmall,
-                            color = tokens.pipelineCyan
+                            color = tokens.textMuted
                         )
                     }
                     IconButton(
@@ -993,9 +1024,9 @@ fun MessageAttachmentCards(attachments: List<ChatAttachment>) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         attachments.forEach { att ->
             Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF091222)),
-                border = BorderStroke(1.dp, tokens.borderStrong),
-                shape = RoundedCornerShape(10.dp),
+                colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
+                border = BorderStroke(0.5.dp, tokens.borderStrong),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1028,7 +1059,7 @@ fun MessageAttachmentCards(attachments: List<ChatAttachment>) {
                                 AttachmentCategory.DOCUMENT -> Icons.Rounded.Description
                             },
                             contentDescription = null,
-                            tint = tokens.meshGreen,
+                            tint = tokens.textPrimary,
                             modifier = Modifier.size(18.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -1042,7 +1073,7 @@ fun MessageAttachmentCards(attachments: List<ChatAttachment>) {
                             Text(
                                 text = att.summaryLabel,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = tokens.pipelineCyan
+                                color = tokens.textMuted
                             )
                         }
                     }

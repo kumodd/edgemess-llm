@@ -28,7 +28,8 @@ sealed class ControlMessage {
         val workerCertFingerprint: String,
         val workerHost: String,
         val workerTensorPort: Int,
-        val workerTransferPort: Int
+        val workerTransferPort: Int,
+        val workerRpcTlsPort: Int = 0
     ) : ControlMessage()
 
     @Serializable
@@ -65,7 +66,8 @@ sealed class ControlMessage {
         val hiddenDim: Int,
         val assignment: ShardAssignment,
         val transferHost: String,
-        val transferPort: Int
+        val transferPort: Int,
+        val planEpoch: Long = 0L
     ) : ControlMessage()
 
     @Serializable
@@ -78,7 +80,9 @@ sealed class ControlMessage {
         val actualSha256: String,
         val mmapBytes: Long,
         val errorMessage: String = "",
-        val alreadyCachedOnWorker: Boolean = false
+        val alreadyCachedOnWorker: Boolean = false,
+        val planEpoch: Long = 0L,
+        val workerRpcTlsPort: Int = 0
     ) : ControlMessage()
 
     @Serializable
@@ -86,7 +90,25 @@ sealed class ControlMessage {
     data class HeartbeatPing(
         val sequence: Long,
         val sentAtMs: Long,
-        val thermalCooldownMs: Long = 0L
+        val thermalCooldownMs: Long = 0L,
+        val isGenerating: Boolean = false,
+        val kvCachedTokens: Int = -1,
+        val kvMaxTokens: Int = 0
+    ) : ControlMessage()
+
+    @Serializable
+    @SerialName("inference_status")
+    data class InferenceStatusSync(
+        val isGenerating: Boolean,
+        val phase: String = "",
+        val modelName: String = "",
+        val turnTokensGenerated: Int = 0,
+        val totalTokensProcessed: Long = 0L,
+        val currentTps: Double = 0.0,
+        val avgStepMs: Double = 0.0,
+        val kvCachedTokens: Int = 0,
+        val kvMaxTokens: Int = 4096,
+        val activeNodes: Int = 1
     ) : ControlMessage()
 
     @Serializable

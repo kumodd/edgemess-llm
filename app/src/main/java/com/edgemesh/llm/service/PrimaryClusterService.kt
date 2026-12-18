@@ -108,7 +108,10 @@ class PrimaryClusterService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val app = application as EdgeMeshApplication
-        if (app.sessionStore.read().activeRole == DeviceRole.PRIMARY) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val canStartFgsFromBg = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            (pm?.isIgnoringBatteryOptimizations(packageName) == true)
+        if (app.sessionStore.read().activeRole == DeviceRole.PRIMARY && canStartFgsFromBg) {
             val restartIntent = Intent(applicationContext, PrimaryClusterService::class.java)
             val pending = PendingIntent.getForegroundService(
                 applicationContext,
@@ -173,7 +176,7 @@ class PrimaryClusterService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, PrimaryClusterService::class.java).setAction(ACTION_STOP))
+            runCatching { context.stopService(Intent(context, PrimaryClusterService::class.java)) }
         }
     }
 }

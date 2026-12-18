@@ -4,14 +4,18 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -28,6 +32,7 @@ import com.edgemesh.llm.ui.screens.PrimaryWorkspaceScreen
 import com.edgemesh.llm.ui.screens.RoleSelectionScreen
 import com.edgemesh.llm.ui.screens.WorkerModeScreen
 import com.edgemesh.llm.ui.theme.EdgeMeshTheme
+import com.edgemesh.llm.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -52,11 +57,38 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
 
         setContent {
-            EdgeMeshTheme {
-                val vm: EdgeMeshViewModel = viewModel()
+            val vm: EdgeMeshViewModel = viewModel()
+            val themeMode by vm.themeMode.collectAsStateWithLifecycle()
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (themeMode) {
+                ThemeMode.DARK -> true
+                ThemeMode.LIGHT -> false
+                ThemeMode.SYSTEM -> systemDark
+            }
+
+            DisposableEffect(isDark) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    }
+                )
+                onDispose {}
+            }
+
+            EdgeMeshTheme(themeMode = themeMode) {
                 val navController = rememberNavController()
                 val context = LocalContext.current
 
@@ -134,7 +166,8 @@ class MainActivity : ComponentActivity() {
                             },
                             onLaunchLoopbackTestbed = {
                                 vm.startAsPrimary(loopbackTestbed = true)
-                            }
+                            },
+                            onToggleTheme = { vm.toggleLightDark(isDark) }
                         )
                     }
 
@@ -171,7 +204,8 @@ class MainActivity : ComponentActivity() {
                             onSetAutoSelect = { enabled -> vm.setAutoSelectOptimalDevices(enabled) },
                             onApplyRecommended = { vm.applyRecommendedClusterSize() },
                             onSpawnDemoPhone = { vm.spawnAdditionalTestbedPhone() },
-                            onHandleAlertAction = { alert -> vm.handleAlertAction(alert) }
+                            onHandleAlertAction = { alert -> vm.handleAlertAction(alert) },
+                            onToggleTheme = { vm.toggleLightDark(isDark) }
                         )
                     }
 
@@ -193,13 +227,16 @@ class MainActivity : ComponentActivity() {
                                 vm.connectWorkerManual(host, pin, cid, port)
                             },
                             onConnectWifiDirectPeer = { vm.connectWifiDirectPeer(it) },
-                            onDisconnect = { vm.disconnectWorkerAndReturnHome() }
+                            onDisconnect = { vm.disconnectWorkerAndReturnHome() },
+                            onToggleTheme = { vm.toggleLightDark(isDark) }
                         )
                     }
 
                     composable(EdgeMeshRoute.PrimaryWorkspace.route) {
                         PrimaryWorkspaceScreen(
                             state = primaryState,
+                            themeMode = themeMode,
+                            onSetThemeMode = { vm.setThemeMode(it) },
                             onSendPrompt = { vm.sendPrompt(it) },
                             onStopGeneration = { vm.stopGeneration() },
                             onClearConversation = { vm.clearConversation() },

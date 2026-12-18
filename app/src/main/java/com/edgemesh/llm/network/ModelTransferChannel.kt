@@ -270,33 +270,39 @@ object ModelTransferChannel {
                 val startLayer = inp.readInt()
                 val endLayer = inp.readInt()
                 val totalBytes = inp.readLong()
+                require(totalBytes >= 0L) { "Invalid negative shard size: $totalBytes" }
                 val expectedFullSha = inp.readUTF()
 
                 val safeNode = nodeId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-                val partFile = File(shardDirectory, "${safeNode}_L${startLayer}_L${endLayer}.part")
-                val finalFile = File(shardDirectory, "${safeNode}_L${startLayer}_L${endLayer}.shard")
+                val shaTag = expectedFullSha.take(8).ifBlank { "raw" }
+                val partFile = File(shardDirectory, "${safeNode}_L${startLayer}_L${endLayer}_$shaTag.part")
+                val finalFile = File(shardDirectory, "${safeNode}_L${startLayer}_L${endLayer}_$shaTag.shard")
                 if (partFile.exists()) partFile.delete()
 
                 val fullDigest = MessageDigest.getInstance("SHA-256")
+                val chunkDigest = MessageDigest.getInstance("SHA-256")
+                val chunkBuf = ByteArray(CHUNK_SIZE)
                 var received = 0L
 
                 FileOutputStream(partFile).use { fos ->
                     while (received < totalBytes) {
                         val chunkLen = inp.readInt()
+                        require(chunkLen in 1..CHUNK_SIZE) { "Invalid shard chunkLen: $chunkLen" }
                         val expectedChunkHash = ByteArray(32)
                         inp.readFully(expectedChunkHash)
-                        val chunk = ByteArray(chunkLen)
-                        inp.readFully(chunk)
+                        inp.readFully(chunkBuf, 0, chunkLen)
 
-                        val actualChunkHash = MessageDigest.getInstance("SHA-256").digest(chunk)
+                        chunkDigest.reset()
+                        chunkDigest.update(chunkBuf, 0, chunkLen)
+                        val actualChunkHash = chunkDigest.digest()
                         if (!MessageDigest.isEqual(expectedChunkHash, actualChunkHash)) {
                             out.writeByte(STATUS_CHUNK_RETRY.toInt())
                             out.flush()
                             continue
                         }
 
-                        fos.write(chunk)
-                        fullDigest.update(chunk)
+                        fos.write(chunkBuf, 0, chunkLen)
+                        fullDigest.update(chunkBuf, 0, chunkLen)
                         received += chunkLen
                         out.writeByte(STATUS_CHUNK_OK.toInt())
                         out.flush()
@@ -308,7 +314,10 @@ object ModelTransferChannel {
                 val actualFullSha = fullDigest.digest().joinToString("") { "%02x".format(it) }
                 if (actualFullSha.equals(expectedFullSha, ignoreCase = true)) {
                     if (finalFile.exists()) finalFile.delete()
-                    partFile.renameTo(finalFile)
+                    if (!partFile.renameTo(finalFile)) {
+                        partFile.copyTo(finalFile, overwrite = true)
+                        partFile.delete()
+                    }
                     writeShardSidecar(finalFile, actualFullSha)
                     out.writeByte(STATUS_COMPLETE_OK.toInt())
                     out.writeUTF(actualFullSha)

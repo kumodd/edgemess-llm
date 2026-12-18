@@ -237,6 +237,119 @@ Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeLoadRealLlamaModel(
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeLoadRealLlamaModelDistributed(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring modelPath,
+    jint nCtx,
+    jint nThreads,
+    jobjectArray rpcEndpoints,
+    jint remoteLayerCount,
+    jfloatArray tensorSplit,
+    jboolean useQ8KvCache,
+    jboolean lowRamMode
+) {
+    edgemesh::LlamaLoadConfig cfg;
+    cfg.modelPath = jstringToStdString(env, modelPath);
+    cfg.nCtx = nCtx;
+    cfg.nThreads = nThreads;
+    cfg.remoteLayerCount = remoteLayerCount;
+    cfg.useQ8KvCache = (useQ8KvCache == JNI_TRUE);
+    cfg.lowRamMode = (lowRamMode == JNI_TRUE);
+
+    if (rpcEndpoints != nullptr) {
+        jsize epCount = env->GetArrayLength(rpcEndpoints);
+        cfg.rpcEndpoints.reserve(static_cast<size_t>(epCount));
+        for (jsize i = 0; i < epCount; ++i) {
+            auto jEp = static_cast<jstring>(env->GetObjectArrayElement(rpcEndpoints, i));
+            std::string ep = jstringToStdString(env, jEp);
+            if (!ep.empty()) cfg.rpcEndpoints.push_back(std::move(ep));
+            if (jEp) env->DeleteLocalRef(jEp);
+        }
+    }
+
+    if (tensorSplit != nullptr) {
+        jsize splitCount = env->GetArrayLength(tensorSplit);
+        cfg.tensorSplit.resize(static_cast<size_t>(splitCount));
+        if (splitCount > 0) {
+            env->GetFloatArrayRegion(tensorSplit, 0, splitCount, cfg.tensorSplit.data());
+        }
+    }
+
+    bool ok = edgemesh::LlamaRuntimeManager::instance().loadModelDistributed(cfg);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeGetLastRealLlamaError(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    std::string err = edgemesh::LlamaRuntimeManager::instance().lastError();
+    return env->NewStringUTF(err.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeShrinkRealLlamaKvCache(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jint keepRecentTokens
+) {
+    edgemesh::LlamaRuntimeManager::instance().shrinkContext(keepRecentTokens);
+}
+
+JNIEXPORT void JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeSetRealLlamaThermalCooldown(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong cooldownMs
+) {
+    edgemesh::LlamaRuntimeManager::instance().setThermalCooldownMs(static_cast<int64_t>(cooldownMs));
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeStartRpcWorkerServer(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring bindHost,
+    jint port,
+    jstring cacheDir,
+    jint nThreads,
+    jlong memLimitBytes
+) {
+    int32_t boundPort = 0;
+    int64_t handle = edgemesh::LlamaRuntimeManager::instance().startRpcWorkerServer(
+        jstringToStdString(env, bindHost),
+        port,
+        jstringToStdString(env, cacheDir),
+        nThreads,
+        static_cast<uint64_t>(std::max<jlong>(0, memLimitBytes)),
+        &boundPort
+    );
+    jlongArray res = env->NewLongArray(2);
+    jlong vals[2] = {static_cast<jlong>(handle), static_cast<jlong>(boundPort)};
+    env->SetLongArrayRegion(res, 0, 2, vals);
+    return res;
+}
+
+JNIEXPORT void JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeStopRpcWorkerServer(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong serverHandle
+) {
+    edgemesh::LlamaRuntimeManager::instance().stopRpcWorkerServer(static_cast<int64_t>(serverHandle));
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeGetProcessRssBytes(
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    return static_cast<jlong>(edgemesh::LlamaRuntimeManager::getProcessRssBytes());
+}
+
 JNIEXPORT void JNICALL
 Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeUnloadRealLlamaModel(
     JNIEnv* /* env */,
@@ -309,6 +422,7 @@ Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeGenerateRealLlamaStr
             return keepGoing == JNI_TRUE;
         }
     );
+    if (cbClass) env->DeleteLocalRef(cbClass);
 
     jlongArray res = env->NewLongArray(5);
     jlong vals[5] = {

@@ -148,7 +148,7 @@ fun WorkerQrScannerDialog(
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = Color(0xFF050A14)
+            color = Color(0xFF0D0D0D)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Top scanner bar
@@ -160,23 +160,23 @@ fun WorkerQrScannerDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = tokens.meshGreen)
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = Color(0xFFECECEC))
                         Column {
                             Text(
-                                text = "Scan Cluster QR Code",
+                                text = "Scan Cluster QR",
                                 style = MaterialTheme.typography.titleMedium,
-                                color = tokens.textPrimary,
-                                fontWeight = FontWeight.Bold
+                                color = Color(0xFFECECEC),
+                                fontWeight = FontWeight.SemiBold
                             )
                             Text(
                                 text = "Auto-connects via TLS 1.3 + SPAKE2",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = tokens.pipelineCyan
+                                color = Color(0xFF9E9E9E)
                             )
                         }
                     }
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close Scanner", tint = tokens.textPrimary)
+                        Icon(Icons.Rounded.Close, contentDescription = "Close Scanner", tint = Color(0xFFECECEC))
                     }
                 }
 
@@ -187,7 +187,7 @@ fun WorkerQrScannerDialog(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
                         .clip(RoundedCornerShape(22.dp))
-                        .background(Color(0xFF0B1324)),
+                        .background(Color(0xFF171717)),
                     contentAlignment = Alignment.Center
                 ) {
                     if (hasCameraPermission) {
@@ -228,8 +228,8 @@ fun WorkerQrScannerDialog(
                                         activeCamera?.cameraControl?.enableTorch(next)
                                     },
                                     shape = CircleShape,
-                                    color = Color(0xCC0F172A),
-                                    border = BorderStroke(1.dp, if (torchEnabled) tokens.meshGreen else tokens.borderStrong)
+                                    color = Color(0xCC171717),
+                                    border = BorderStroke(0.5.dp, if (torchEnabled) tokens.meshGreen else tokens.borderStrong)
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -239,13 +239,13 @@ fun WorkerQrScannerDialog(
                                         Icon(
                                             imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
                                             contentDescription = "Toggle Torch",
-                                            tint = if (torchEnabled) tokens.meshGreen else tokens.textPrimary,
+                                            tint = if (torchEnabled) tokens.meshGreen else Color(0xFFECECEC),
                                             modifier = Modifier.size(18.dp)
                                         )
                                         Text(
                                             text = if (torchEnabled) "Torch On" else "Torch",
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = tokens.textPrimary
+                                            color = Color(0xFFECECEC)
                                         )
                                     }
                                 }
@@ -254,8 +254,8 @@ fun WorkerQrScannerDialog(
                             Surface(
                                 onClick = { useFrontCamera = !useFrontCamera },
                                 shape = CircleShape,
-                                color = Color(0xCC0F172A),
-                                border = BorderStroke(1.dp, tokens.borderStrong)
+                                color = Color(0xCC171717),
+                                border = BorderStroke(0.5.dp, Color(0xFF444444))
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -265,13 +265,13 @@ fun WorkerQrScannerDialog(
                                     Icon(
                                         imageVector = Icons.Rounded.Cameraswitch,
                                         contentDescription = "Switch Camera",
-                                        tint = tokens.pipelineCyan,
+                                        tint = Color(0xFFECECEC),
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
                                         text = "Flip Lens",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = tokens.textPrimary
+                                        color = Color(0xFFECECEC)
                                     )
                                 }
                             }
@@ -285,30 +285,30 @@ fun WorkerQrScannerDialog(
                             Icon(
                                 imageVector = Icons.Rounded.QrCodeScanner,
                                 contentDescription = null,
-                                tint = tokens.pipelineCyan,
+                                tint = Color(0xFFECECEC),
                                 modifier = Modifier.size(48.dp)
                             )
                             Text(
                                 text = "Camera Access Needed for Live QR Scanning",
                                 style = MaterialTheme.typography.titleMedium,
-                                color = tokens.textPrimary,
+                                color = Color(0xFFECECEC),
                                 textAlign = TextAlign.Center
                             )
                             Text(
                                 text = "Camera frames are processed 100% locally on-device to read the Primary phone's TLS 1.3 + SPAKE2 pairing QR code.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = tokens.textMuted,
+                                color = Color(0xFF9E9E9E),
                                 textAlign = TextAlign.Center
                             )
                             Button(
                                 onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = tokens.meshGreen,
-                                    contentColor = Color(0xFF052E16)
+                                    containerColor = Color.White,
+                                    contentColor = Color(0xFF0D0D0D)
                                 ),
-                                shape = RoundedCornerShape(12.dp)
+                                shape = RoundedCornerShape(24.dp)
                             ) {
-                                Text("Grant Camera Permission", fontWeight = FontWeight.Bold)
+                                Text("Grant Camera Permission", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -325,7 +325,7 @@ fun WorkerQrScannerDialog(
                     Text(
                         text = scanHint,
                         style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textMuted,
+                        color = Color(0xFF9E9E9E),
                         textAlign = TextAlign.Center
                     )
                     OutlinedButton(
@@ -333,12 +333,12 @@ fun WorkerQrScannerDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp),
-                        border = BorderStroke(1.dp, tokens.borderStrong),
-                        shape = RoundedCornerShape(12.dp)
+                        border = BorderStroke(0.5.dp, Color(0xFF444444)),
+                        shape = RoundedCornerShape(24.dp)
                     ) {
-                        Icon(Icons.Rounded.Image, contentDescription = null, tint = tokens.pipelineCyan, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Image, contentDescription = null, tint = Color(0xFFECECEC), modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Scan QR from Saved Screenshot / Image", color = tokens.textPrimary)
+                        Text("Scan QR from Image", color = Color(0xFFECECEC))
                     }
                 }
             }

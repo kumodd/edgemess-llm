@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -87,16 +89,19 @@ fun PairingQrCard(
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-        border = BorderStroke(1.dp, tokens.borderSubtle),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         shape = RoundedCornerShape(16.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Lock,
                         contentDescription = null,
@@ -105,20 +110,23 @@ fun PairingQrCard(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Zero-Trust SPAKE2 Pairing",
+                        text = "Zero-Trust Pairing",
                         style = MaterialTheme.typography.titleMedium,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Surface(
                     color = tokens.meshGreenDim,
-                    shape = RoundedCornerShape(8.dp)
+                    shape = CircleShape
                 ) {
                     Text(
                         text = "TLS 1.3",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.meshGreen,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -131,8 +139,8 @@ fun PairingQrCard(
                 // High-contrast QR box with quiet zone
                 Box(
                     modifier = Modifier
-                        .size(136.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .size(132.dp)
+                        .clip(RoundedCornerShape(14.dp))
                         .background(Color.White)
                         .padding(8.dp)
                 ) {
@@ -142,7 +150,7 @@ fun PairingQrCard(
                             for (x in 0 until qrMatrix.size) {
                                 if (qrMatrix.isDark(x, y)) {
                                     drawRect(
-                                        color = Color(0xFF0F172A),
+                                        color = Color(0xFF0D0D0D),
                                         topLeft = Offset(x * cell, y * cell),
                                         size = Size(cell + 0.5f, cell + 0.5f)
                                     )
@@ -154,10 +162,10 @@ fun PairingQrCard(
 
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Text(
-                        text = "6-DIGIT PAIRING PIN",
+                        text = "PAIRING PIN",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textMuted
                     )
@@ -167,17 +175,22 @@ fun PairingQrCard(
                         fontWeight = FontWeight.Bold,
                         fontSize = 26.sp,
                         letterSpacing = 2.sp,
-                        color = tokens.meshGreen
+                        color = tokens.textPrimary
                     )
                     Text(
                         text = "Cluster: ${payload.clusterId}",
                         style = MaterialTheme.typography.labelMedium,
-                        color = tokens.textPrimary
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Host: ${payload.primaryHost}:${payload.controlPort}",
+                        text = "${payload.primaryHost}:${payload.controlPort}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = tokens.pipelineCyan
+                        fontFamily = FontFamily.Monospace,
+                        color = tokens.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "Cert: ${payload.certFingerprintSha256.take(16).chunked(4).joinToString(":")}",
@@ -193,21 +206,24 @@ fun PairingQrCard(
                 onClick = onCopyPairingUri,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
-                border = BorderStroke(1.dp, tokens.borderStrong),
-                shape = RoundedCornerShape(12.dp)
+                    .heightIn(min = 44.dp),
+                border = BorderStroke(0.5.dp, tokens.borderStrong),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.ContentCopy,
                     contentDescription = null,
-                    tint = tokens.pipelineCyan,
-                    modifier = Modifier.size(18.dp)
+                    tint = tokens.textPrimary,
+                    modifier = Modifier.size(16.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "Copy Pairing URI for Supporting Device",
+                    text = "Copy Pairing URI",
                     color = tokens.textPrimary,
-                    style = MaterialTheme.typography.titleSmall
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -258,7 +274,7 @@ fun LayerSplitBar(
                             text = if (assignments.size <= 5) a.layerLabel else "${a.layerCount}L",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFF0F172A),
+                            color = Color.White,
                             maxLines = 1
                         )
                     }
@@ -336,26 +352,28 @@ fun StarRingTopologyCanvas(
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-        border = BorderStroke(1.dp, tokens.borderSubtle),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         shape = RoundedCornerShape(16.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Star-Ring Hybrid Topology (${ringNodes.size} Active)",
+                        text = "Cluster Topology (${ringNodes.size} Active)",
                         style = MaterialTheme.typography.titleMedium,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     if (idleCount > 0) {
                         Text(
-                            text = "+$idleCount connected phone(s) in Idle Standby",
+                            text = "+$idleCount standby phone(s)",
                             style = MaterialTheme.typography.labelSmall,
-                            color = tokens.pipelineCyan
+                            color = tokens.textMuted
                         )
                     }
                 }
@@ -591,32 +609,38 @@ fun TpsSparklineChart(
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-        border = BorderStroke(1.dp, tokens.borderSubtle),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         shape = RoundedCornerShape(16.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Generation Throughput (TPS)",
+                        text = "Generation Throughput",
                         style = MaterialTheme.typography.titleMedium,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Target: 4–8 tok/s • Last hop: ${"%.2f".format(latestHop)} ms",
+                        text = "Target: 4–8 tok/s · Last hop: ${"%.2f".format(latestHop)} ms",
                         style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textMuted
+                        color = tokens.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Text(
                     text = "${"%.1f".format(latestTps)} tok/s",
                     style = MaterialTheme.typography.headlineSmall,
                     fontFamily = FontFamily.Monospace,
-                    color = tokens.meshGreen
+                    color = tokens.meshGreen,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
@@ -624,8 +648,8 @@ fun TpsSparklineChart(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(120.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(tokens.background)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(tokens.surfaceChrome)
                     .padding(10.dp)
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
@@ -697,7 +721,7 @@ fun AlertActionBanner(
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = bg.copy(alpha = 0.85f)),
-        border = BorderStroke(1.dp, border),
+        border = BorderStroke(0.5.dp, border.copy(alpha = 0.5f)),
         shape = RoundedCornerShape(14.dp)
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -726,17 +750,20 @@ fun AlertActionBanner(
                     onClick = { onActionClick(alert) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .heightIn(min = 42.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = accent,
-                        contentColor = Color(0xFF0F172A)
+                        contentColor = Color.White
                     ),
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                 ) {
                     Text(
                         text = alert.actionLabel,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

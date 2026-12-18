@@ -59,18 +59,17 @@ class CapabilityProfiler(private val context: Context) {
             if (socName.isNotBlank()) append(" ($socName)")
             if (benchNeonHint(abi)) append(" • ARM NEON")
         }
-        val gpuNpuInfo = when {
-            supportsVulkanCompute -> "Vulkan Compute GPU + Android NNAPI"
-            supportsVulkan -> "Vulkan Graphics/Compute + ARM NEON"
-            else -> "ARM NEON SIMD (CPU)"
-        }
-        val backendLabel = if (supportsVulkan || supportsVulkanCompute) {
-            "llama.cpp (ARM64 NEON + Vulkan)"
-        } else {
-            "llama.cpp (ARM64 NEON)"
-        }
-
         val bench = NativeInferenceBridge.runMatmulBenchmark(benchmarkDurationMs)
+        val gpuNpuInfo = if (bench.neonAccelerated) {
+            "ARM64 NEON SIMD (CPU)"
+        } else {
+            "ARM64 CPU"
+        }
+        val backendLabel = if (bench.neonAccelerated) {
+            "llama.cpp (ARM64 NEON CPU)"
+        } else {
+            "llama.cpp (CPU)"
+        }
 
         val score = computeCapabilityScore(
             gflops = bench.gflops,
@@ -129,12 +128,14 @@ class CapabilityProfiler(private val context: Context) {
         } else {
             NativeInferenceBridge.NativeShardTelemetry(0, -1, 0, 4096, 0L, 0L, 0.0)
         }
+        val processRss = NativeInferenceBridge.getProcessRssBytes()
+        val effectiveShardRam = maxOf(nativeTel.mmapBytes, processRss)
 
         return NodeTelemetrySnapshot(
             nodeId = nodeId,
             timestampMs = System.currentTimeMillis(),
             availableRamBytes = memInfo.availMem,
-            usedShardRamBytes = nativeTel.mmapBytes,
+            usedShardRamBytes = effectiveShardRam,
             kvCacheBytes = nativeTel.kvCacheBytes,
             kvCachedTokens = nativeTel.kvCachedTokens,
             kvMaxTokens = nativeTel.kvMaxTokens,
@@ -221,7 +222,7 @@ class CapabilityProfiler(private val context: Context) {
         ): Double {
             val ramGb = (availableRamBytes / 1_073_741_824.0).coerceIn(0.5, 16.0)
             val computeFactor = (gflops.coerceAtLeast(1.0) / 10.0).coerceIn(0.25, 4.0)
-            val gpuBonus = if (supportsVulkan) 1.15 else 1.0
+            val gpuBonus = 1.0
 
             val thermalFactor = when (thermalLevel) {
                 ThermalLevel.NOMINAL -> 1.0

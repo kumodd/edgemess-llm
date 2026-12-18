@@ -1,139 +1,19 @@
 #include "gguf_parser.h"
+#include "gguf.h"
+#include "llama.h"
 
 #include <algorithm>
-#include <cmath>
+#include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <sys/stat.h>
 
 namespace edgemesh {
 namespace {
 
-constexpr uint32_t GGUF_MAGIC = 0x46554747u;  // "GGUF" little-endian
-
-enum GgufValueType : uint32_t {
-    GGUF_TYPE_UINT8 = 0,
-    GGUF_TYPE_INT8 = 1,
-    GGUF_TYPE_UINT16 = 2,
-    GGUF_TYPE_INT16 = 3,
-    GGUF_TYPE_UINT32 = 4,
-    GGUF_TYPE_INT32 = 5,
-    GGUF_TYPE_FLOAT32 = 6,
-    GGUF_TYPE_BOOL = 7,
-    GGUF_TYPE_STRING = 8,
-    GGUF_TYPE_ARRAY = 9,
-    GGUF_TYPE_UINT64 = 10,
-    GGUF_TYPE_INT64 = 11,
-    GGUF_TYPE_FLOAT64 = 12,
-};
-
-struct BinaryReader {
-    std::ifstream file;
-    uint64_t fileSize = 0;
-
-    bool open(const std::string& path) {
-        file.open(path, std::ios::binary | std::ios::ate);
-        if (!file.is_open()) return false;
-        fileSize = static_cast<uint64_t>(file.tellg());
-        file.seekg(0, std::ios::beg);
-        return true;
-    }
-
-    template <typename T>
-    bool read(T& out) {
-        return static_cast<bool>(file.read(reinterpret_cast<char*>(&out), sizeof(T)));
-    }
-
-    bool readString(std::string& out) {
-        uint64_t len = 0;
-        if (!read(len) || len > (64ull * 1024ull * 1024ull)) return false;
-        out.resize(static_cast<size_t>(len));
-        if (len == 0) return true;
-        return static_cast<bool>(file.read(out.data(), static_cast<std::streamsize>(len)));
-    }
-
-    bool skip(uint64_t bytes) {
-        file.seekg(static_cast<std::streamoff>(bytes), std::ios::cur);
-        return static_cast<bool>(file);
-    }
-
-    uint64_t pos() {
-        return static_cast<uint64_t>(file.tellg());
-    }
-};
-
-uint64_t scalarSize(uint32_t type) {
-    switch (type) {
-        case GGUF_TYPE_UINT8:
-        case GGUF_TYPE_INT8:
-        case GGUF_TYPE_BOOL: return 1;
-        case GGUF_TYPE_UINT16:
-        case GGUF_TYPE_INT16: return 2;
-        case GGUF_TYPE_UINT32:
-        case GGUF_TYPE_INT32:
-        case GGUF_TYPE_FLOAT32: return 4;
-        case GGUF_TYPE_UINT64:
-        case GGUF_TYPE_INT64:
-        case GGUF_TYPE_FLOAT64: return 8;
-        default: return 0;
-    }
-}
-
-bool skipValue(BinaryReader& r, uint32_t valueType) {
-    if (valueType == GGUF_TYPE_STRING) {
-        uint64_t len = 0;
-        return r.read(len) && r.skip(len);
-    }
-    if (valueType == GGUF_TYPE_ARRAY) {
-        uint32_t elemType = 0;
-        uint64_t count = 0;
-        if (!r.read(elemType) || !r.read(count)) return false;
-        uint64_t fixed = scalarSize(elemType);
-        if (fixed > 0) {
-            return r.skip(fixed * count);
-        }
-        for (uint64_t i = 0; i < count; ++i) {
-            if (!skipValue(r, elemType)) return false;
-        }
-        return true;
-    }
-    uint64_t sz = scalarSize(valueType);
-    return sz > 0 && r.skip(sz);
-}
-
-// Compute approximate GGML tensor byte size for standard GGUF quantization types
-uint64_t estimateGgmlTensorBytes(uint32_t ggmlType, uint64_t elementCount) {
-    switch (ggmlType) {
-        case 0: return elementCount * 4;                          // F32
-        case 1: return elementCount * 2;                          // F16
-        case 2: return ((elementCount + 31) / 32) * 18;           // Q4_0
-        case 3: return ((elementCount + 31) / 32) * 20;           // Q4_1
-        case 6: return ((elementCount + 31) / 32) * 22;           // Q5_0
-        case 7: return ((elementCount + 31) / 32) * 24;           // Q5_1
-        case 8: return ((elementCount + 31) / 32) * 34;           // Q8_0
-        case 12: return ((elementCount + 255) / 256) * 144;       // Q4_K (Q4_K_M)
-        case 13: return ((elementCount + 255) / 256) * 176;       // Q5_K
-        case 14: return ((elementCount + 255) / 256) * 210;       // Q6_K
-        case 23: return ((elementCount + 255) / 256) * 136;       // IQ4_XS
-        default: return ((elementCount + 31) / 32) * 18;
-    }
-}
-
-std::string ggmlTypeName(uint32_t ggmlType) {
-    switch (ggmlType) {
-        case 0: return "F32";
-        case 1: return "F16";
-        case 2: return "Q4_0";
-        case 8: return "Q8_0";
-        case 12: return "Q4_K_M";
-        case 13: return "Q5_K_M";
-        case 14: return "Q6_K";
-        case 23: return "IQ4_XS";
-        default: return "Q4_K_M";
-    }
-}
+constexpr uint32_t GGUF_MAGIC_U32 = 0x46554747u;  // "GGUF" little-endian
 
 int32_t extractLayerIndex(const std::string& tensorName) {
     const std::string prefix = "blk.";
@@ -161,6 +41,50 @@ std::string escapeJson(const std::string& s) {
         }
     }
     return out;
+}
+
+std::string readMetaString(const struct gguf_context* ctx, const std::string& key) {
+    int64_t id = gguf_find_key(ctx, key.c_str());
+    if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_STRING) return "";
+    const char* v = gguf_get_val_str(ctx, id);
+    return v ? std::string(v) : "";
+}
+
+int32_t readMetaInt32(const struct gguf_context* ctx, const std::string& key, int32_t fallback) {
+    int64_t id = gguf_find_key(ctx, key.c_str());
+    if (id < 0) return fallback;
+    switch (gguf_get_kv_type(ctx, id)) {
+        case GGUF_TYPE_UINT32: return static_cast<int32_t>(gguf_get_val_u32(ctx, id));
+        case GGUF_TYPE_INT32:  return gguf_get_val_i32(ctx, id);
+        case GGUF_TYPE_UINT64: return static_cast<int32_t>(gguf_get_val_u64(ctx, id));
+        case GGUF_TYPE_INT64:  return static_cast<int32_t>(gguf_get_val_i64(ctx, id));
+        case GGUF_TYPE_UINT16: return static_cast<int32_t>(gguf_get_val_u16(ctx, id));
+        case GGUF_TYPE_INT16:  return static_cast<int32_t>(gguf_get_val_i16(ctx, id));
+        case GGUF_TYPE_UINT8:  return static_cast<int32_t>(gguf_get_val_u8(ctx, id));
+        case GGUF_TYPE_INT8:   return static_cast<int32_t>(gguf_get_val_i8(ctx, id));
+        case GGUF_TYPE_ARRAY: {
+            // Handle per-layer arrays (e.g., Gemma 4 head_count_kv per layer) safely
+            size_t n = gguf_get_arr_n(ctx, id);
+            if (n == 0) return fallback;
+            enum gguf_type arrType = gguf_get_arr_type(ctx, id);
+            const void* data = gguf_get_arr_data(ctx, id);
+            if (!data) return fallback;
+            int64_t sum = 0;
+            if (arrType == GGUF_TYPE_UINT32) {
+                const auto* arr = static_cast<const uint32_t*>(data);
+                for (size_t i = 0; i < n; ++i) sum += arr[i];
+                return static_cast<int32_t>(std::max<int64_t>(1, (sum + static_cast<int64_t>(n) - 1) / static_cast<int64_t>(n)));
+            }
+            if (arrType == GGUF_TYPE_INT32) {
+                const auto* arr = static_cast<const int32_t*>(data);
+                for (size_t i = 0; i < n; ++i) sum += arr[i];
+                return static_cast<int32_t>(std::max<int64_t>(1, (sum + static_cast<int64_t>(n) - 1) / static_cast<int64_t>(n)));
+            }
+            return fallback;
+        }
+        default:
+            return fallback;
+    }
 }
 
 template <typename T>
@@ -194,156 +118,148 @@ uint64_t alignUp(uint64_t value, uint64_t alignment) {
     return rem == 0 ? value : value + (alignment - rem);
 }
 
+uint64_t estimateGgmlTensorBytes(uint32_t ggmlType, uint64_t elementCount) {
+    switch (ggmlType) {
+        case 0: return elementCount * 4;
+        case 1: return elementCount * 2;
+        case 8: return ((elementCount + 31) / 32) * 34;
+        case 12: return ((elementCount + 255) / 256) * 144;
+        default: return ((elementCount + 31) / 32) * 18;
+    }
+}
+
 }  // namespace
 
 GgufModelInfo parseGgufFile(const std::string& path) {
     GgufModelInfo info;
-    BinaryReader r;
-    if (!r.open(path)) {
+
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || st.st_size <= 0) {
         info.error = "Unable to open GGUF file: " + path;
         return info;
     }
-    info.fileSizeBytes = r.fileSize;
+    info.fileSizeBytes = static_cast<uint64_t>(st.st_size);
 
-    uint32_t magic = 0;
-    if (!r.read(magic) || magic != GGUF_MAGIC) {
-        info.error = "Invalid GGUF header magic (expected 'GGUF')";
-        return info;
-    }
-    if (!r.read(info.version) || (info.version < 2 || info.version > 3)) {
-        info.error = "Unsupported GGUF version: " + std::to_string(info.version);
-        return info;
-    }
-
-    uint64_t tensorCount = 0;
-    uint64_t kvCount = 0;
-    if (!r.read(tensorCount) || !r.read(kvCount)) {
-        info.error = "Truncated GGUF header counts";
+    struct gguf_init_params params = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+    struct gguf_context* ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        info.error = "Invalid or corrupt GGUF file: " + path;
         return info;
     }
 
-    for (uint64_t i = 0; i < kvCount; ++i) {
-        std::string key;
-        uint32_t valType = 0;
-        if (!r.readString(key) || !r.read(valType)) {
-            info.error = "Corrupt GGUF metadata entry";
-            return info;
+    info.version = gguf_get_version(ctx);
+    info.alignment = gguf_get_alignment(ctx);
+    info.tensorDataOffset = gguf_get_data_offset(ctx);
+
+    info.modelName = readMetaString(ctx, "general.name");
+    info.architecture = readMetaString(ctx, "general.architecture");
+    if (info.architecture.empty()) {
+        info.architecture = "llama";
+    }
+
+    // Read architecture-scoped keys strictly so vision/audio sub-blocks never clobber LLM params
+    const std::string& arch = info.architecture;
+    info.layerCount = readMetaInt32(ctx, arch + ".block_count", 0);
+    info.embeddingLength = readMetaInt32(ctx, arch + ".embedding_length", 0);
+    info.contextLength = readMetaInt32(ctx, arch + ".context_length", 4096);
+    info.headCount = readMetaInt32(ctx, arch + ".attention.head_count", 32);
+    info.headCountKv = readMetaInt32(ctx, arch + ".attention.head_count_kv", info.headCount);
+    info.slidingWindowSize = readMetaInt32(ctx, arch + ".attention.sliding_window", 0);
+    int32_t explicitKeyLen = readMetaInt32(ctx, arch + ".attention.key_length", 0);
+    if (explicitKeyLen > 0) {
+        info.headDim = explicitKeyLen;
+    } else if (info.embeddingLength > 0 && info.headCount > 0) {
+        info.headDim = std::max(32, info.embeddingLength / info.headCount);
+    }
+
+    info.quantizationLabel = readMetaString(ctx, "edgemesh.quant_label");
+    int32_t fileType = readMetaInt32(ctx, "general.file_type", -1);
+    if (info.quantizationLabel.empty() && fileType >= 0) {
+        const char* ftName = llama_ftype_name(static_cast<enum llama_ftype>(fileType));
+        if (ftName != nullptr && std::string(ftName) != "unknown") {
+            info.quantizationLabel = ftName;
         }
+    }
 
-        if (key == "general.name" && valType == GGUF_TYPE_STRING) {
-            if (!r.readString(info.modelName)) return info;
-        } else if (key == "general.architecture" && valType == GGUF_TYPE_STRING) {
-            if (!r.readString(info.architecture)) return info;
-        } else if (key == "general.alignment" && valType == GGUF_TYPE_UINT32) {
-            uint32_t a = 32;
-            if (!r.read(a)) return info;
-            if (a > 0) info.alignment = a;
-        } else if (key.size() >= 12 && key.rfind(".block_count") == key.size() - 12 &&
-                   (valType == GGUF_TYPE_UINT32 || valType == GGUF_TYPE_INT32)) {
-            uint32_t v = 0;
-            if (!r.read(v)) return info;
-            info.layerCount = static_cast<int32_t>(v);
-        } else if (key.size() >= 17 && key.rfind(".embedding_length") == key.size() - 17 &&
-                   (valType == GGUF_TYPE_UINT32 || valType == GGUF_TYPE_INT32)) {
-            uint32_t v = 0;
-            if (!r.read(v)) return info;
-            info.embeddingLength = static_cast<int32_t>(v);
-        } else if (key.size() >= 15 && key.rfind(".context_length") == key.size() - 15 &&
-                   (valType == GGUF_TYPE_UINT32 || valType == GGUF_TYPE_INT32)) {
-            uint32_t v = 0;
-            if (!r.read(v)) return info;
-            info.contextLength = static_cast<int32_t>(v);
-        } else if (key.size() >= 21 && key.rfind(".attention.head_count") == key.size() - 21 &&
-                   (valType == GGUF_TYPE_UINT32 || valType == GGUF_TYPE_INT32)) {
-            uint32_t v = 0;
-            if (!r.read(v)) return info;
-            info.headCount = static_cast<int32_t>(v);
-        } else if (key.size() >= 24 && key.rfind(".attention.head_count_kv") == key.size() - 24 &&
-                   (valType == GGUF_TYPE_UINT32 || valType == GGUF_TYPE_INT32)) {
-            uint32_t v = 0;
-            if (!r.read(v)) return info;
-            info.headCountKv = static_cast<int32_t>(v);
-        } else if (key == "edgemesh.quant_label" && valType == GGUF_TYPE_STRING) {
-            if (!r.readString(info.quantizationLabel)) return info;
-        } else if (key == "edgemesh.param_billions_x10" && valType == GGUF_TYPE_UINT32) {
-            uint32_t v = 0;
-            if (!r.read(v)) return info;
-            info.parameterEstimate = static_cast<uint64_t>(v) * 100000000ull;
-        } else if (key == "tokenizer.ggml.tokens" && valType == GGUF_TYPE_ARRAY) {
-            uint32_t elemType = 0;
-            uint64_t count = 0;
-            if (!r.read(elemType) || !r.read(count)) return info;
-            info.vocabSize = static_cast<int32_t>(count);
-            for (uint64_t j = 0; j < count; ++j) {
-                if (!skipValue(r, elemType)) return info;
+    int32_t paramBillionsX10 = readMetaInt32(ctx, "edgemesh.param_billions_x10", 0);
+    if (paramBillionsX10 > 0) {
+        info.parameterEstimate = static_cast<uint64_t>(paramBillionsX10) * 100000000ull;
+    }
+
+    int64_t tokKey = gguf_find_key(ctx, "tokenizer.ggml.tokens");
+    if (tokKey >= 0 && gguf_get_kv_type(ctx, tokKey) == GGUF_TYPE_ARRAY) {
+        info.vocabSize = static_cast<int32_t>(gguf_get_arr_n(ctx, tokKey));
+    }
+
+    const int64_t nTensors = gguf_get_n_tensors(ctx);
+    info.tensors.reserve(static_cast<size_t>(std::min<int64_t>(nTensors, 32768)));
+
+    uint64_t totalElements = 0;
+    uint64_t embedAndHeadBytes = 0;
+    enum ggml_type dominantType = GGML_TYPE_Q4_K;
+    uint64_t maxTypeBytes = 0;
+
+    std::map<int32_t, GgufLayerRange> byLayer;
+    int32_t maxLayerSeen = -1;
+
+    for (int64_t i = 0; i < nTensors; ++i) {
+        GgufTensorEntry entry;
+        const char* tName = gguf_get_tensor_name(ctx, i);
+        entry.name = tName ? tName : "";
+        const int64_t* ne = gguf_get_tensor_ne(ctx, i);
+        uint64_t elems = 1;
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (ne[d] > 1 || d == 0) {
+                entry.dims.push_back(static_cast<uint64_t>(std::max<int64_t>(1, ne[d])));
+            }
+            elems *= static_cast<uint64_t>(std::max<int64_t>(1, ne[d]));
+        }
+        enum ggml_type tType = gguf_get_tensor_type(ctx, i);
+        entry.ggmlType = static_cast<uint32_t>(tType);
+        entry.relativeOffset = static_cast<uint64_t>(gguf_get_tensor_offset(ctx, i));
+        entry.byteSize = static_cast<uint64_t>(gguf_get_tensor_size(ctx, i));
+        entry.layerIndex = extractLayerIndex(entry.name);
+
+        totalElements += elems;
+
+        if (entry.layerIndex >= 0) {
+            maxLayerSeen = std::max(maxLayerSeen, entry.layerIndex);
+            if (entry.byteSize > maxTypeBytes) {
+                maxTypeBytes = entry.byteSize;
+                dominantType = tType;
+            }
+            uint64_t absStart = info.tensorDataOffset + entry.relativeOffset;
+            uint64_t absEnd = std::min(info.fileSizeBytes, absStart + entry.byteSize);
+            auto it = byLayer.find(entry.layerIndex);
+            if (it == byLayer.end()) {
+                GgufLayerRange lr;
+                lr.layerIndex = entry.layerIndex;
+                lr.startOffset = absStart;
+                lr.endOffset = absEnd;
+                lr.byteSize = entry.byteSize; // Sum exact tensor byte sizes, never max-min span!
+                lr.tensorCount = 1;
+                byLayer[entry.layerIndex] = lr;
+            } else {
+                it->second.startOffset = std::min(it->second.startOffset, absStart);
+                it->second.endOffset = std::max(it->second.endOffset, absEnd);
+                it->second.byteSize += entry.byteSize;
+                it->second.tensorCount += 1;
             }
         } else {
-            if (!skipValue(r, valType)) {
-                info.error = "Failed skipping metadata key: " + key;
-                return info;
+            if (entry.name.rfind("token_embd", 0) == 0 ||
+                entry.name.rfind("per_layer_token_embd", 0) == 0 ||
+                entry.name.rfind("output", 0) == 0) {
+                embedAndHeadBytes += entry.byteSize;
             }
         }
-    }
 
-    info.tensors.reserve(static_cast<size_t>(std::min<uint64_t>(tensorCount, 16384)));
-    uint64_t totalElements = 0;
-    uint32_t dominantType = 12;
-
-    for (uint64_t i = 0; i < tensorCount; ++i) {
-        GgufTensorEntry entry;
-        uint32_t nDims = 0;
-        if (!r.readString(entry.name) || !r.read(nDims) || nDims > 8) {
-            info.error = "Corrupt tensor descriptor at index " + std::to_string(i);
-            return info;
-        }
-        uint64_t elems = 1;
-        entry.dims.resize(nDims);
-        for (uint32_t d = 0; d < nDims; ++d) {
-            if (!r.read(entry.dims[d])) {
-                info.error = "Truncated tensor dimensions";
-                return info;
-            }
-            elems *= entry.dims[d];
-        }
-        if (!r.read(entry.ggmlType) || !r.read(entry.relativeOffset)) {
-            info.error = "Truncated tensor offset";
-            return info;
-        }
-        entry.byteSize = estimateGgmlTensorBytes(entry.ggmlType, elems);
-        entry.layerIndex = extractLayerIndex(entry.name);
-        if (entry.layerIndex >= 0) {
-            dominantType = entry.ggmlType;
-        }
-        totalElements += elems;
         info.tensors.push_back(std::move(entry));
     }
 
-    info.tensorDataOffset = alignUp(r.pos(), info.alignment);
-
-    // Group contiguous byte ranges per transformer block
-    std::map<int32_t, GgufLayerRange> byLayer;
-    int32_t maxLayerSeen = -1;
-    for (const auto& t : info.tensors) {
-        if (t.layerIndex < 0) continue;
-        maxLayerSeen = std::max(maxLayerSeen, t.layerIndex);
-        uint64_t absStart = info.tensorDataOffset + t.relativeOffset;
-        uint64_t absEnd = std::min(info.fileSizeBytes, absStart + t.byteSize);
-        auto it = byLayer.find(t.layerIndex);
-        if (it == byLayer.end()) {
-            GgufLayerRange lr;
-            lr.layerIndex = t.layerIndex;
-            lr.startOffset = absStart;
-            lr.endOffset = absEnd;
-            lr.byteSize = (absEnd > absStart) ? (absEnd - absStart) : 0;
-            lr.tensorCount = 1;
-            byLayer[t.layerIndex] = lr;
-        } else {
-            it->second.startOffset = std::min(it->second.startOffset, absStart);
-            it->second.endOffset = std::max(it->second.endOffset, absEnd);
-            it->second.byteSize = it->second.endOffset - it->second.startOffset;
-            it->second.tensorCount += 1;
-        }
-    }
+    gguf_free(ctx);
 
     if (info.layerCount <= 0 && maxLayerSeen >= 0) {
         info.layerCount = maxLayerSeen + 1;
@@ -354,15 +270,14 @@ GgufModelInfo parseGgufFile(const std::string& path) {
     if (info.modelName.empty()) {
         info.modelName = "Imported GGUF Model";
     }
-    if (info.architecture.empty()) {
-        info.architecture = "llama";
-    }
     if (info.quantizationLabel.empty()) {
-        info.quantizationLabel = ggmlTypeName(dominantType);
+        const char* tName = ggml_type_name(dominantType);
+        info.quantizationLabel = tName ? tName : "Q4_K";
     }
     if (info.parameterEstimate == 0) {
         info.parameterEstimate = totalElements;
     }
+    info.embeddingAndHeadBytes = embedAndHeadBytes;
 
     for (auto& kv : byLayer) {
         info.layerRanges.push_back(kv.second);
@@ -385,7 +300,6 @@ bool createDemoQuantizedGguf(
     const uint32_t ggmlTypeQ4K = 12;  // Q4_K_M
     const uint64_t kvCount = 9;
 
-    // 2 tensors per transformer block (attn_qkv + ffn_gate_up) + token_embd + output_norm
     struct Spec {
         std::string name;
         uint64_t dim0;
@@ -398,8 +312,6 @@ bool createDemoQuantizedGguf(
     std::vector<Spec> specs;
     specs.reserve(static_cast<size_t>(layerCount * 2 + 2));
 
-    // Compact weights per layer (~64 KB/layer = ~2.6 MB total for 40 layers)
-    // so offline cluster setup, SHA-256 verification, and mmap succeed in < 2 seconds
     const uint64_t compactRows = 256;
     const uint64_t compactCols = 256;
     uint64_t cursor = 0;
@@ -418,15 +330,13 @@ bool createDemoQuantizedGguf(
     }
     pushTensor("output.weight", compactRows, compactCols, ggmlTypeQ4K);
 
-    // Header
-    writePod(out, GGUF_MAGIC);
+    writePod(out, GGUF_MAGIC_U32);
     uint32_t version = 3;
     writePod(out, version);
     uint64_t tensorCount = static_cast<uint64_t>(specs.size());
     writePod(out, tensorCount);
     writePod(out, kvCount);
 
-    // Metadata KVs matching 9B Q4_K_M architectural topology
     writeKvString(out, "general.architecture", "gemma2");
     writeKvString(out, "general.name", modelName);
     writeKvU32(out, "general.alignment", alignment);
@@ -435,9 +345,8 @@ bool createDemoQuantizedGguf(
     writeKvU32(out, "gemma2.context_length", static_cast<uint32_t>(contextLength));
     writeKvU32(out, "gemma2.attention.head_count", 32);
     writeKvString(out, "edgemesh.quant_label", "Q4_K_M");
-    writeKvU32(out, "edgemesh.param_billions_x10", 90);  // 9.0B topology target
+    writeKvU32(out, "edgemesh.param_billions_x10", 90);
 
-    // Tensor descriptors
     for (const auto& s : specs) {
         writeGgufString(out, s.name);
         uint32_t nDims = 2;
@@ -448,7 +357,6 @@ bool createDemoQuantizedGguf(
         writePod(out, s.relOffset);
     }
 
-    // Pad header up to alignment
     uint64_t headerEnd = static_cast<uint64_t>(out.tellp());
     uint64_t dataStart = alignUp(headerEnd, alignment);
     if (dataStart > headerEnd) {
@@ -456,7 +364,6 @@ bool createDemoQuantizedGguf(
         out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
     }
 
-    // Deterministic quantized weight blocks
     std::vector<uint8_t> blockBuf;
     uint32_t seed = 0x5EED1234u;
     for (size_t idx = 0; idx < specs.size(); ++idx) {
@@ -489,8 +396,11 @@ std::string ggufModelInfoToJson(const GgufModelInfo& info) {
     oss << "\"contextLength\":" << info.contextLength << ",";
     oss << "\"headCount\":" << info.headCount << ",";
     oss << "\"headCountKv\":" << info.headCountKv << ",";
+    oss << "\"headDim\":" << info.headDim << ",";
+    oss << "\"slidingWindowSize\":" << info.slidingWindowSize << ",";
     oss << "\"vocabSize\":" << info.vocabSize << ",";
     oss << "\"parameterEstimate\":" << info.parameterEstimate << ",";
+    oss << "\"embeddingAndHeadBytes\":" << info.embeddingAndHeadBytes << ",";
     oss << "\"layerRanges\":[";
     for (size_t i = 0; i < info.layerRanges.size(); ++i) {
         const auto& lr = info.layerRanges[i];

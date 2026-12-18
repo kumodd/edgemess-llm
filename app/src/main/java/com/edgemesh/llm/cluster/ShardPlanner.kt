@@ -29,7 +29,23 @@ object ShardPlanner {
     const val FAILOVER_TWO_NODE_RAM_CEILING_BYTES = 3_200_000_000L
     const val PRIMARY_EMBED_HEAD_OVERHEAD_BYTES = 360_000_000L // Tokenizer + Embeddings + LM head
     const val WORKER_RUNTIME_OVERHEAD_BYTES = 140_000_000L // Native runtime + activation scratch + TLS buffers
-    const val OS_HEADROOM_RESERVE_BYTES = 650_000_000L // Minimum OS / background reserve
+    const val OS_HEADROOM_RESERVE_BYTES = 650_000_000L // Minimum OS / background reserve on Primary
+    const val WORKER_OS_HEADROOM_RESERVE_BYTES = 750_000_000L // OS + RPC reserve on Worker
+
+    /**
+     * Computes the physical RAM budget safely usable for model weights + KV cache + runtime
+     * scratch on a single device after preserving OS headroom.
+     */
+    fun safePhysicalRamBudgetBytes(role: DeviceRole, availableRamBytes: Long): Long {
+        val osReserve = if (role == DeviceRole.PRIMARY) {
+            OS_HEADROOM_RESERVE_BYTES
+        } else {
+            WORKER_OS_HEADROOM_RESERVE_BYTES
+        }
+        val afterOs = (availableRamBytes - osReserve).coerceAtLeast(0L)
+        val ratioCap = (availableRamBytes * 0.78).toLong().coerceAtLeast(0L)
+        return min(afterOs, ratioCap)
+    }
 
     data class ShardPlanResult(
         val feasible: Boolean,
@@ -38,7 +54,13 @@ object ShardPlanner {
         val peakEstimatedRamBytes: Long,
         val exceedsThreeNodeTarget: Boolean,
         val notes: String,
-        val idleOverflowNodeIds: List<String> = emptyList()
+        val idleOverflowNodeIds: List<String> = emptyList(),
+        val perLayerWeightBytes: Long = 0L,
+        val kvBytesPerLayer: Long = 0L,
+        val primaryFixedOverheadBytes: Long = 0L,
+        val primaryEmbeddingAndHeadBytes: Long = 0L,
+        val workerFixedOverheadBytes: Long = WORKER_RUNTIME_OVERHEAD_BYTES,
+        val totalAllocatableLayers: Int = 0
     )
 
     fun computePlan(
@@ -67,8 +89,18 @@ object ShardPlanner {
         val overflowIdleIds = sortedCandidates.drop(effectiveLimit).map { it.nodeId }
 
         val totalModelWeights = model.estimatedTotalWeightsBytes
+        val primaryEmbedAndHead = if (model.embeddingAndHeadBytes > 0L) {
+            model.embeddingAndHeadBytes.coerceAtMost(totalModelWeights / 2)
+        } else {
+            PRIMARY_EMBED_HEAD_OVERHEAD_BYTES.coerceAtMost(totalModelWeights / 2)
+        }
+        val primaryFixedOverhead = if (model.embeddingAndHeadBytes > 0L) {
+            primaryEmbedAndHead + 200_000_000L
+        } else {
+            PRIMARY_EMBED_HEAD_OVERHEAD_BYTES
+        }
         val perLayerWeightBytes =
-            ((totalModelWeights - PRIMARY_EMBED_HEAD_OVERHEAD_BYTES).coerceAtLeast(totalModelWeights / 2)) / totalLayers
+            ((totalModelWeights - primaryEmbedAndHead).coerceAtLeast(totalModelWeights / 2)) / totalLayers
 
         // Per-node policy ceiling adapts smoothly with cluster size while respecting physical free RAM
         val policyCap = when {
@@ -83,41 +115,63 @@ object ShardPlanner {
         }
 
         var effectiveContext = requestedContextTokens.coerceIn(512, model.contextLength.coerceAtLeast(512))
-        fun kvBytesPerLayer(ctx: Int): Long = (ctx.toLong() * 1400L) // Q8_0 GQA KV-cache budget per layer
+        val headDim = if (model.headDim > 0) model.headDim else (model.embeddingLength / model.headCount.coerceAtLeast(1)).coerceIn(64, 512)
+        val kvHeads = model.headCountKv.coerceAtLeast(1)
+        fun kvBytesPerLayer(ctx: Int): Long {
+            val effectiveWindow = if (model.slidingWindowSize > 0) {
+                val swa = min(ctx, model.slidingWindowSize)
+                if (model.architecture.contains("gemma", ignoreCase = true)) {
+                    (0.8 * swa + 0.2 * ctx).toLong()
+                } else {
+                    swa.toLong()
+                }
+            } else {
+                ctx.toLong()
+            }
+            // Q8_0 K+V (~1.0625 B/elem * 2)
+            return ((effectiveWindow * kvHeads.toLong() * headDim.toLong() * 17L) / 8L).coerceAtLeast(ctx.toLong() * 512L)
+        }
 
-        fun safeRamBudgetForNode(cap: DeviceCapability): Long {
-            val afterOsReserve = (cap.availableRamBytes - OS_HEADROOM_RESERVE_BYTES).coerceAtLeast(256_000_000L)
-            val ratioSafe = (cap.availableRamBytes * 0.78).toLong()
-            val physicalSafeCap = min(afterOsReserve, ratioSafe).coerceAtLeast(256_000_000L)
-            return if (model.isDemoSynthetic) {
+        fun safeRamBudgetForNode(cap: DeviceCapability, enforcePolicyCap: Boolean): Long {
+            val physicalSafeCap = safePhysicalRamBudgetBytes(cap.role, cap.availableRamBytes)
+            return if (!enforcePolicyCap) {
+                if (model.isDemoSynthetic) max(physicalSafeCap, 2_400_000_000L) else physicalSafeCap
+            } else if (model.isDemoSynthetic) {
                 min(policyCap, max(physicalSafeCap, 2_400_000_000L))
             } else {
                 min(policyCap, physicalSafeCap)
             }
         }
 
-        fun maxLayersForNode(cap: DeviceCapability, ctx: Int): Int {
-            val nodeBudget = safeRamBudgetForNode(cap)
+        fun maxLayersForNode(cap: DeviceCapability, ctx: Int, enforcePolicyCap: Boolean): Int {
+            val nodeBudget = safeRamBudgetForNode(cap, enforcePolicyCap)
             val fixedOverhead = if (cap.role == DeviceRole.PRIMARY) {
-                PRIMARY_EMBED_HEAD_OVERHEAD_BYTES
+                primaryFixedOverhead
             } else {
                 WORKER_RUNTIME_OVERHEAD_BYTES
             }
             val perLayerTotal = (perLayerWeightBytes + kvBytesPerLayer(ctx)).coerceAtLeast(1L)
             val usable = nodeBudget - fixedOverhead
-            if (usable < perLayerTotal) return 1
-            return (usable / perLayerTotal).toInt().coerceAtLeast(1)
+            if (usable < perLayerTotal) return 0
+            return (usable / perLayerTotal).toInt()
         }
 
-        var maxCaps = activeNodes.map { maxLayersForNode(it, effectiveContext) }
-        if (maxCaps.sum() < totalLayers && effectiveContext > 1024) {
+        var maxCaps = activeNodes.map { maxLayersForNode(it, effectiveContext, enforcePolicyCap = true) }
+        if (maxCaps.sum() < totalLayers || maxCaps.any { it < 1 }) {
+            // Allow high-RAM workers in heterogeneous clusters to use their full safe physical RAM before shrinking ctx
+            val physicalCaps = activeNodes.map { maxLayersForNode(it, effectiveContext, enforcePolicyCap = false) }
+            if (physicalCaps.sum() > maxCaps.sum() || (maxCaps.any { it < 1 } && physicalCaps.all { it >= 1 })) {
+                maxCaps = physicalCaps
+            }
+        }
+        if ((maxCaps.sum() < totalLayers || maxCaps.any { it < 1 }) && effectiveContext > 1024) {
             // Shrink context window automatically to free KV-cache RAM for tight clusters
             effectiveContext = 1024
-            maxCaps = activeNodes.map { maxLayersForNode(it, effectiveContext) }
+            maxCaps = activeNodes.map { maxLayersForNode(it, effectiveContext, enforcePolicyCap = false) }
         }
 
         val totalFeasibleCapacity = maxCaps.sum()
-        val feasible = totalFeasibleCapacity >= totalLayers
+        val feasible = maxCaps.all { it >= 1 } && totalFeasibleCapacity >= totalLayers
 
         // Compute execution-speed weights (layers/sec) so faster phones get proportionally more layers
         // and every phone finishes its forward pass in balanced wall-clock time!
@@ -156,7 +210,7 @@ object ShardPlanner {
 
             val (fileStart, fileEnd) = resolveByteRange(model, startLayer, endLayer)
             val fixedOverhead = if (node.role == DeviceRole.PRIMARY) {
-                PRIMARY_EMBED_HEAD_OVERHEAD_BYTES
+                primaryFixedOverhead
             } else {
                 WORKER_RUNTIME_OVERHEAD_BYTES
             }
@@ -196,6 +250,7 @@ object ShardPlanner {
                 "Balanced ${activeNodes.size}-device pipeline split across $totalLayers transformer blocks (peak ${formatGb(peakRam)}/device)."
         }
 
+        val resolvedKvPerLayer = kvBytesPerLayer(effectiveContext)
         return ShardPlanResult(
             feasible = feasible,
             assignments = assignments,
@@ -203,7 +258,13 @@ object ShardPlanner {
             peakEstimatedRamBytes = peakRam,
             exceedsThreeNodeTarget = exceedsTarget,
             notes = note,
-            idleOverflowNodeIds = overflowIdleIds
+            idleOverflowNodeIds = overflowIdleIds,
+            perLayerWeightBytes = perLayerWeightBytes,
+            kvBytesPerLayer = resolvedKvPerLayer,
+            primaryFixedOverheadBytes = primaryFixedOverhead,
+            primaryEmbeddingAndHeadBytes = primaryEmbedAndHead,
+            workerFixedOverheadBytes = WORKER_RUNTIME_OVERHEAD_BYTES,
+            totalAllocatableLayers = totalFeasibleCapacity
         )
     }
 
@@ -213,7 +274,6 @@ object ShardPlanner {
      */
     fun estimateRelativeLayerSpeed(cap: DeviceCapability): Double {
         val gflopsTerm = cap.benchmarkGflops.coerceIn(2.0, 120.0)
-        val vulkanBoost = if (cap.supportsVulkan) 1.12 else 1.0
         val coreFactor = (cap.cpuCores.coerceIn(2, 12) / 8.0).coerceIn(0.6, 1.25)
         val thermalFactor = when (cap.thermalStatus) {
             ThermalLevel.NOMINAL -> 1.0
@@ -223,7 +283,7 @@ object ShardPlanner {
             ThermalLevel.CRITICAL -> 0.25
         }
         val ramComfort = (cap.availableRamBytes / 4_000_000_000.0).coerceIn(0.55, 1.35)
-        return (gflopsTerm * 0.65 + cap.capabilityScore * 3.5 * 0.35) * vulkanBoost * coreFactor * thermalFactor * ramComfort
+        return (gflopsTerm * 0.65 + cap.capabilityScore * 3.5 * 0.35) * coreFactor * thermalFactor * ramComfort
     }
 
     private fun allocateLayersWaterFilling(

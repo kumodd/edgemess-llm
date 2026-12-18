@@ -38,8 +38,11 @@ struct GgufModelInfo {
     int32_t contextLength = 4096;
     int32_t headCount = 32;
     int32_t headCountKv = 8;
+    int32_t headDim = 128;
+    int32_t slidingWindowSize = 0;
     int32_t vocabSize = 32000;
     uint64_t parameterEstimate = 0;
+    uint64_t embeddingAndHeadBytes = 0;
     std::vector<GgufTensorEntry> tensors;
     std::vector<GgufLayerRange> layerRanges;
 };

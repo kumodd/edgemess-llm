@@ -3,8 +3,22 @@
 #include <android/log.h>
 #include <algorithm>
 #include <chrono>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <new>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <unistd.h>
 
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
+
+#include "ggml-cpu.h"
+#include "ggml-rpc.h"
 #include "llama.h"
 
 #define LLAMA_TAG "EdgeMeshLlama"
@@ -14,19 +28,50 @@
 namespace edgemesh {
 namespace {
 
+bool checkCpuCompatibility(std::string& outErr) {
+#if defined(__aarch64__) && defined(__linux__)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+#ifndef HWCAP_FPHP
+#define HWCAP_FPHP (1UL << 9)
+#endif
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+    if ((hwcap & HWCAP_ASIMDDP) == 0 || (hwcap & HWCAP_FPHP) == 0) {
+        outErr = "Device SoC lacks ARMv8.2 dotprod/fp16 instructions required by native ggml-cpu";
+        return false;
+    }
+#endif
+    return true;
+}
+
+size_t readAvailableSystemRamBytes() {
+#if defined(__linux__) || defined(__ANDROID__)
+    std::ifstream meminfo("/proc/meminfo");
+    if (!meminfo.is_open()) {
+        return 0;
+    }
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        size_t kb = 0;
+        if (std::sscanf(line.c_str(), "MemAvailable: %zu kB", &kb) == 1 && kb > 0) {
+            return kb * 1024ULL;
+        }
+    }
+#endif
+    return 0;
+}
+
 // Ensures JNI NewStringUTF never receives a trailing incomplete multi-byte UTF-8 sequence.
 size_t validUtf8PrefixLen(const std::string& s) {
     if (s.empty()) return 0;
     size_t n = s.size();
-    // Check up to the last 3 bytes for an incomplete UTF-8 lead byte
     for (size_t back = 1; back <= 4 && back <= n; ++back) {
         unsigned char c = static_cast<unsigned char>(s[n - back]);
         if ((c & 0x80u) == 0x00u) {
-            // Single-byte ASCII at end -> valid if back == 1
-            return (back == 1) ? n : n;
+            return n;
         }
         if ((c & 0xC0u) == 0xC0u) {
-            // Found UTF-8 start byte
             size_t expectedLen = 1;
             if ((c & 0xE0u) == 0xC0u) expectedLen = 2;
             else if ((c & 0xF0u) == 0xE0u) expectedLen = 3;
@@ -64,7 +109,6 @@ std::string buildChatFormattedPrompt(
     const std::vector<std::pair<std::string, std::string>>& messages
 ) {
     if (isQwen3) {
-        // Explicit Qwen3 ChatML with /no_think + empty <think> block so code & math answers stream immediately
         std::string sysPrompt =
             "You are a helpful, accurate AI assistant skilled in programming, mathematics, and clear explanations. "
             "Format code in fenced Markdown blocks, tables in Markdown, and math equations in LaTeX.";
@@ -93,14 +137,17 @@ std::string buildChatFormattedPrompt(
     const char* tmpl = llama_model_chat_template(model, nullptr);
     std::vector<llama_chat_message> chatMsgs;
     std::vector<std::string> ownedStrings;
-    ownedStrings.reserve(messages.size() * 2 + 2);
+    const bool hasExplicitSystem = !messages.empty() && messages[0].first == "system";
+    ownedStrings.reserve(messages.size() * 2 + (hasExplicitSystem ? 0 : 2));
 
-    ownedStrings.emplace_back("system");
-    ownedStrings.emplace_back(
-        "You are a helpful, accurate AI assistant skilled in programming, mathematics, and clear explanations. "
-        "Provide direct answers and clean, working code."
-    );
-    chatMsgs.push_back({ownedStrings[0].c_str(), ownedStrings[1].c_str()});
+    if (!hasExplicitSystem) {
+        ownedStrings.emplace_back("system");
+        ownedStrings.emplace_back(
+            "You are a helpful, accurate AI assistant skilled in programming, mathematics, and clear explanations. "
+            "Provide direct answers and clean, working code."
+        );
+        chatMsgs.push_back({ownedStrings[0].c_str(), ownedStrings[1].c_str()});
+    }
 
     for (const auto& m : messages) {
         ownedStrings.push_back(m.first);
@@ -137,8 +184,10 @@ std::string buildChatFormattedPrompt(
         }
     }
 
-    // Universal ChatML fallback if GGUF lacks chat_template metadata
-    std::string fallback = "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n";
+    std::string fallback;
+    if (!hasExplicitSystem) {
+        fallback = "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n";
+    }
     for (const auto& m : messages) {
         fallback += "<|im_start|>" + m.first + "\n" + m.second + "<|im_end|>\n";
     }
@@ -153,12 +202,41 @@ LlamaRuntimeManager& LlamaRuntimeManager::instance() {
     return mgr;
 }
 
-bool LlamaRuntimeManager::loadModel(const std::string& modelPath, int32_t nCtx, int32_t nThreads) {
-    std::lock_guard<std::mutex> lock(mutex_);
+void LlamaRuntimeManager::ensureBackendInitializedLocked() {
+    if (!backendInitialized_) {
+        std::signal(SIGPIPE, SIG_IGN);
+        llama_log_set([](enum ggml_log_level level, const char* text, void*) {
+            if (level >= GGML_LOG_LEVEL_WARN && text) {
+                __android_log_print(ANDROID_LOG_WARN, LLAMA_TAG, "%s", text);
+            }
+        }, nullptr);
+        llama_backend_init();
+        backendInitialized_ = true;
+    }
+}
 
-    if (model_ != nullptr && ctx_ != nullptr && loadedPath_ == modelPath) {
-        LLOGI("Reusing already-loaded llama.cpp model: %s", modelPath.c_str());
-        return true;
+void LlamaRuntimeManager::cleanupActiveRpcServersLocked() {
+    for (const auto& ep : activeRpcEndpoints_) {
+        ggml_backend_rpc_remove_server(ep.c_str());
+    }
+    activeRpcEndpoints_.clear();
+}
+
+bool LlamaRuntimeManager::loadModel(const std::string& modelPath, int32_t nCtx, int32_t nThreads) {
+    LlamaLoadConfig cfg;
+    cfg.modelPath = modelPath;
+    cfg.nCtx = nCtx;
+    cfg.nThreads = nThreads;
+    return loadModelDistributed(cfg);
+}
+
+bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lastError_.clear();
+
+    if (!checkCpuCompatibility(lastError_)) {
+        LLOGE("%s", lastError_.c_str());
+        return false;
     }
 
     if (ctx_ != nullptr) {
@@ -169,29 +247,117 @@ bool LlamaRuntimeManager::loadModel(const std::string& modelPath, int32_t nCtx, 
         llama_model_free(model_);
         model_ = nullptr;
     }
+    loadedPath_.clear();
     cachedTokens_.clear();
+    cleanupActiveRpcServersLocked();
 
-    if (!backendInitialized_) {
-        llama_log_set([](enum ggml_log_level level, const char* text, void*) {
-            if (level >= GGML_LOG_LEVEL_WARN && text) {
-                __android_log_print(ANDROID_LOG_WARN, LLAMA_TAG, "%s", text);
-            }
-        }, nullptr);
-        llama_backend_init();
-        backendInitialized_ = true;
-    }
+    ensureBackendInitializedLocked();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0;
+    // Avoid duplicating Q4_K/Q4_0 tensors into non-evictable anonymous heap when RAM is tight
+    mparams.use_extra_bufts = !config.lowRamMode;
 
-    model_ = llama_model_load_from_file(modelPath.c_str(), mparams);
-    if (model_ == nullptr) {
-        LLOGE("Failed to load GGUF model via llama.cpp: %s", modelPath.c_str());
+    std::vector<ggml_backend_dev_t> rpcDevices;
+    std::vector<float> normalizedSplits;
+    llama_model_tensor_buft_override cpuHeadOverrides[2] = {
+        {nullptr, nullptr},
+        {nullptr, nullptr}
+    };
+
+    const bool useDistributedRpc = !config.rpcEndpoints.empty() && config.remoteLayerCount > 0;
+    if (useDistributedRpc) {
+        for (const auto& ep : config.rpcEndpoints) {
+            ggml_backend_reg_t reg = ggml_backend_rpc_add_server(ep.c_str());
+            if (reg == nullptr) {
+                lastError_ = "Failed to connect to worker RPC endpoint " + ep;
+                LLOGE("%s", lastError_.c_str());
+                cleanupActiveRpcServersLocked();
+                return false;
+            }
+            activeRpcEndpoints_.push_back(ep);
+            size_t devCount = ggml_backend_reg_dev_count(reg);
+            if (devCount == 0) {
+                lastError_ = "Worker RPC endpoint reported zero compute devices: " + ep;
+                LLOGE("%s", lastError_.c_str());
+                cleanupActiveRpcServersLocked();
+                return false;
+            }
+            rpcDevices.push_back(ggml_backend_reg_dev_get(reg, 0));
+        }
+        rpcDevices.push_back(nullptr);
+
+        mparams.devices = rpcDevices.data();
+        mparams.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        // +1 accounts for dev_output slot so exact remoteLayerCount repeating layers offload
+        mparams.n_gpu_layers = config.remoteLayerCount + 1;
+
+        // Keep LM output norm + projection on Primary CPU so logits (~vocab_size floats) never cross Wi-Fi
+        cpuHeadOverrides[0].pattern = "^output(\\.|_norm\\.)";
+        cpuHeadOverrides[0].buft = ggml_backend_cpu_buffer_type();
+        mparams.tensor_buft_overrides = cpuHeadOverrides;
+
+        // Stream remote tensors through a single staging buffer instead of mapping the entire file on Primary
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+
+        const size_t nWorkers = config.rpcEndpoints.size();
+        const size_t splitBufLen = std::max<size_t>(nWorkers, llama_max_devices());
+        normalizedSplits.assign(splitBufLen, 0.0f);
+        for (size_t i = 0; i < nWorkers; ++i) {
+            float raw = (i < config.tensorSplit.size()) ? config.tensorSplit[i] : 1.0f;
+            normalizedSplits[i] = std::max(1.0f, raw);
+        }
+        // Offset cumulative boundary by -0.1 and absorb +1 output slot on the final worker
+        normalizedSplits[0] = std::max(0.5f, normalizedSplits[0] - 0.1f);
+        normalizedSplits[nWorkers - 1] += 1.1f;
+        mparams.tensor_split = normalizedSplits.data();
+
+        LLOGI("Loading distributed model '%s' across Primary + %zu RPC worker(s) (remoteLayers=%d, lowRam=%d, q8Kv=%d)",
+              config.modelPath.c_str(), nWorkers, config.remoteLayerCount,
+              config.lowRamMode ? 1 : 0, config.useQ8KvCache ? 1 : 0);
+    } else {
+        mparams.n_gpu_layers = 0;
+        mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+        LLOGI("Loading local single-node model '%s' (lowRam=%d, q8Kv=%d)",
+              config.modelPath.c_str(), config.lowRamMode ? 1 : 0, config.useQ8KvCache ? 1 : 0);
+    }
+
+    const size_t availPrimaryRam = readAvailableSystemRamBytes();
+    if (availPrimaryRam > 0 && availPrimaryRam < 600ULL * 1024ULL * 1024ULL) {
+        lastError_ = "Insufficient free RAM on Primary device (< 600 MB available)";
+        LLOGE("%s (%zu bytes)", lastError_.c_str(), availPrimaryRam);
+        cleanupActiveRpcServersLocked();
         return false;
     }
 
-    nCtx_ = std::clamp(nCtx, 512, 8192);
-    nThreads_ = std::clamp(nThreads, 2, 8);
+    try {
+        model_ = llama_model_load_from_file(config.modelPath.c_str(), mparams);
+    } catch (const std::bad_alloc&) {
+        model_ = nullptr;
+        lastError_ = "Out of memory allocating model tensors on Primary device";
+        LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
+        cleanupActiveRpcServersLocked();
+        return false;
+    } catch (const std::exception& e) {
+        model_ = nullptr;
+        lastError_ = std::string("Model load exception: ") + e.what();
+        LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
+        cleanupActiveRpcServersLocked();
+        return false;
+    }
+
+    if (model_ == nullptr) {
+        if (hasAnyRpcFailed()) {
+            lastError_ = "Worker RPC connection dropped while streaming model weights";
+        } else {
+            lastError_ = "Insufficient cluster RAM — model weights exceeded safe memory budget on one or more devices";
+        }
+        LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
+        cleanupActiveRpcServersLocked();
+        return false;
+    }
+
+    nCtx_ = std::clamp(config.nCtx, 256, 16384);
+    nThreads_ = std::clamp(config.nThreads, 2, 8);
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(nCtx_);
@@ -199,29 +365,60 @@ bool LlamaRuntimeManager::loadModel(const std::string& modelPath, int32_t nCtx, 
     cparams.n_ubatch = 256;
     cparams.n_threads = nThreads_;
     cparams.n_threads_batch = nThreads_;
+    cparams.offload_kqv = true;
+    cparams.swa_full = false;
+    if (config.useQ8KvCache) {
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
+    cparams.abort_callback = [](void* userData) -> bool {
+        auto* flag = static_cast<std::atomic<bool>*>(userData);
+        return flag != nullptr && flag->load(std::memory_order_relaxed);
+    };
+    cparams.abort_callback_data = &abortRequested_;
 
-    ctx_ = llama_init_from_model(model_, cparams);
-    if (ctx_ == nullptr) {
-        LLOGE("Failed to initialize llama_context for: %s", modelPath.c_str());
+    try {
+        ctx_ = llama_init_from_model(model_, cparams);
+    } catch (const std::bad_alloc&) {
+        ctx_ = nullptr;
+        lastError_ = "Out of memory allocating KV cache context (reduce context window or add another phone)";
+        LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
         llama_model_free(model_);
         model_ = nullptr;
+        cleanupActiveRpcServersLocked();
+        return false;
+    } catch (const std::exception& e) {
+        ctx_ = nullptr;
+        lastError_ = std::string("KV cache initialization exception: ") + e.what();
+        LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
+        llama_model_free(model_);
+        model_ = nullptr;
+        cleanupActiveRpcServersLocked();
         return false;
     }
 
-    loadedPath_ = modelPath;
+    if (ctx_ == nullptr) {
+        lastError_ = hasAnyRpcFailed()
+            ? "Worker RPC disconnected while allocating distributed KV cache"
+            : "Failed to allocate KV cache context (reduce context window or add another phone)";
+        LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
+        llama_model_free(model_);
+        model_ = nullptr;
+        cleanupActiveRpcServersLocked();
+        return false;
+    }
 
-    // Detect Qwen3 family by architecture metadata or template inspection
+    loadedPath_ = config.modelPath;
+
     char archBuf[64] = {0};
     int32_t archLen = llama_model_meta_val_str(model_, "general.architecture", archBuf, sizeof(archBuf));
     std::string arch = (archLen > 0) ? std::string(archBuf, static_cast<size_t>(archLen)) : "";
-    const char* tmpl = llama_model_chat_template(model_, nullptr);
-    std::string tmplStr = tmpl ? tmpl : "";
-    isQwen3Family_ = (arch.find("qwen3") != std::string::npos) ||
-                     (modelPath.find("qwen3") != std::string::npos) ||
-                     (tmplStr.find("<think>") != std::string::npos);
+    isQwen3Family_ = (arch == "qwen3" || arch == "qwen3moe");
 
-    LLOGI("Loaded real llama.cpp model '%s' (arch=%s, isQwen3=%d, nCtx=%d, threads=%d)",
-          modelPath.c_str(), arch.c_str(), isQwen3Family_ ? 1 : 0, nCtx_, nThreads_);
+    LLOGI("Loaded llama.cpp model '%s' (arch=%s, isQwen3=%d, nCtx=%d, threads=%d, rpcWorkers=%zu)",
+          config.modelPath.c_str(), arch.c_str(), isQwen3Family_ ? 1 : 0, nCtx_, nThreads_,
+          activeRpcEndpoints_.size());
     return true;
 }
 
@@ -237,6 +434,7 @@ void LlamaRuntimeManager::unloadModel() {
     }
     loadedPath_.clear();
     cachedTokens_.clear();
+    cleanupActiveRpcServersLocked();
 }
 
 bool LlamaRuntimeManager::isModelLoaded() const {
@@ -247,6 +445,11 @@ bool LlamaRuntimeManager::isModelLoaded() const {
 std::string LlamaRuntimeManager::loadedModelPath() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return loadedPath_;
+}
+
+std::string LlamaRuntimeManager::lastError() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lastError_;
 }
 
 void LlamaRuntimeManager::resetConversation() {
@@ -260,13 +463,120 @@ void LlamaRuntimeManager::resetConversation() {
 void LlamaRuntimeManager::shrinkContext(int32_t keepRecentTokens) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (ctx_ == nullptr || cachedTokens_.empty()) return;
-    if (static_cast<int32_t>(cachedTokens_.size()) <= keepRecentTokens) return;
-    llama_memory_clear(llama_get_memory(ctx_), false);
-    cachedTokens_.clear();
+    int32_t total = static_cast<int32_t>(cachedTokens_.size());
+    if (total <= keepRecentTokens) return;
+
+    const int32_t keepHead = std::min<int32_t>(32, keepRecentTokens / 4);
+    const int32_t keepTail = std::max<int32_t>(64, keepRecentTokens - keepHead);
+    const int32_t discardStart = keepHead;
+    const int32_t discardEnd = total - keepTail;
+
+    llama_memory_t mem = llama_get_memory(ctx_);
+    if (discardEnd > discardStart && llama_memory_seq_rm(mem, 0, discardStart, discardEnd)) {
+        llama_memory_seq_add(mem, 0, discardEnd, -1, -(discardEnd - discardStart));
+        std::vector<int32_t> trimmed;
+        trimmed.reserve(static_cast<size_t>(keepHead + keepTail));
+        trimmed.insert(trimmed.end(), cachedTokens_.begin(), cachedTokens_.begin() + keepHead);
+        trimmed.insert(trimmed.end(), cachedTokens_.end() - keepTail, cachedTokens_.end());
+        cachedTokens_.swap(trimmed);
+        LLOGI("Trimmed real llama.cpp KV cache from %d to %zu tokens", total, cachedTokens_.size());
+    } else {
+        llama_memory_clear(mem, false);
+        cachedTokens_.clear();
+    }
 }
 
 void LlamaRuntimeManager::requestAbort() {
     abortRequested_.store(true);
+}
+
+void LlamaRuntimeManager::setThermalCooldownMs(int64_t cooldownMs) {
+    thermalCooldownMs_.store(std::max<int64_t>(0, cooldownMs));
+}
+
+bool LlamaRuntimeManager::hasAnyRpcFailed() const {
+    for (const auto& ep : activeRpcEndpoints_) {
+        if (ggml_backend_rpc_has_failed(ep.c_str())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int64_t LlamaRuntimeManager::startRpcWorkerServer(
+    const std::string& bindHost,
+    int32_t port,
+    const std::string& cacheDir,
+    int32_t nThreads,
+    uint64_t memLimitBytes,
+    int32_t* outBoundPort
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string compatErr;
+    if (!checkCpuCompatibility(compatErr)) {
+        lastError_ = compatErr;
+        LLOGE("%s", compatErr.c_str());
+        return -1;
+    }
+    ensureBackendInitializedLocked();
+
+    ggml_backend_dev_t cpuDev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpuDev == nullptr) {
+        lastError_ = "No ggml CPU device available for worker RPC server";
+        return -1;
+    }
+    std::string endpoint = bindHost + ":" + std::to_string(port);
+    int boundPort = 0;
+    int64_t handle = ggml_backend_rpc_start_server_ex(
+        endpoint.c_str(),
+        cacheDir.empty() ? nullptr : cacheDir.c_str(),
+        static_cast<size_t>(std::clamp(nThreads, 1, 8)),
+        1,
+        &cpuDev,
+        static_cast<size_t>(memLimitBytes),
+        &boundPort
+    );
+    if (outBoundPort != nullptr) {
+        *outBoundPort = boundPort;
+    }
+    LLOGI("Started worker RPC server handle=%lld endpoint=%s:%d cache=%s memCap=%llu MB",
+          static_cast<long long>(handle), bindHost.c_str(), boundPort, cacheDir.c_str(),
+          static_cast<unsigned long long>(memLimitBytes / (1024ULL * 1024ULL)));
+    return handle;
+}
+
+void LlamaRuntimeManager::stopRpcWorkerServer(int64_t serverHandle) {
+    if (serverHandle <= 0) return;
+    ggml_backend_rpc_stop_server(serverHandle);
+    LLOGI("Stopped worker RPC server handle=%lld", static_cast<long long>(serverHandle));
+}
+
+uint64_t LlamaRuntimeManager::getProcessRssBytes() {
+    std::ifstream smaps("/proc/self/smaps_rollup");
+    if (smaps.is_open()) {
+        std::string line;
+        while (std::getline(smaps, line)) {
+            if (line.rfind("Pss:", 0) == 0) {
+                std::istringstream iss(line.substr(4));
+                uint64_t kb = 0;
+                if (iss >> kb) {
+                    return kb * 1024ULL;
+                }
+            }
+        }
+    }
+    std::ifstream statm("/proc/self/statm");
+    if (statm.is_open()) {
+        uint64_t vmPages = 0;
+        uint64_t rssPages = 0;
+        if (statm >> vmPages >> rssPages) {
+            long pageSize = ::sysconf(_SC_PAGE_SIZE);
+            if (pageSize > 0) {
+                return rssPages * static_cast<uint64_t>(pageSize);
+            }
+        }
+    }
+    return 0ULL;
 }
 
 LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
@@ -280,8 +590,10 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     abortRequested_.store(false);
 
     std::lock_guard<std::mutex> lock(mutex_);
+    lastError_.clear();
     if (model_ == nullptr || ctx_ == nullptr) {
         stats.error = "Real GGUF model is not loaded in llama.cpp";
+        lastError_ = stats.error;
         return stats;
     }
 
@@ -299,6 +611,7 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     );
     if (nTokens <= 0) {
         stats.error = "Prompt tokenization returned empty sequence";
+        lastError_ = stats.error;
         return stats;
     }
 
@@ -313,15 +626,14 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
             true
         ) < 0) {
         stats.error = "Failed to tokenize formatted chat prompt";
+        lastError_ = stats.error;
         return stats;
     }
 
-    // Ensure prompt fits safely inside context window with room for generation
     const int32_t targetGen = std::clamp(maxNewTokens, 32, 1024);
     const int32_t maxPromptAllowed = std::max(128, nCtx_ - targetGen - 16);
     if (static_cast<int32_t>(promptTokens.size()) > maxPromptAllowed) {
-        // Keep beginning (system prompt) + most recent tail
-        const int32_t keepHead = 48;
+        const int32_t keepHead = std::min<int32_t>(48, maxPromptAllowed / 4);
         const int32_t keepTail = maxPromptAllowed - keepHead;
         std::vector<llama_token> trimmed;
         trimmed.reserve(static_cast<size_t>(maxPromptAllowed));
@@ -332,7 +644,6 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
         cachedTokens_.clear();
     }
 
-    // Compute exact multi-turn KV-cache prefix reuse (FR-10)
     size_t commonPrefix = 0;
     const size_t maxPrefix = std::min(cachedTokens_.size(), promptTokens.size() > 0 ? promptTokens.size() - 1 : 0);
     while (commonPrefix < maxPrefix && cachedTokens_[commonPrefix] == promptTokens[commonPrefix]) {
@@ -359,13 +670,13 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     llama_batch_ext* batch = llama_batch_ext_init(ctx_);
     auto tStart = std::chrono::steady_clock::now();
 
-    // Prefill only delta tokens [commonPrefix .. promptTokens.size()) in chunks of 256
     const int32_t prefillBatchCap = 256;
     size_t cursor = commonPrefix;
     while (cursor < promptTokens.size()) {
         if (abortRequested_.load()) {
             llama_batch_ext_free(batch);
             stats.error = "Generation stopped";
+            lastError_ = stats.error;
             return stats;
         }
         size_t end = std::min(promptTokens.size(), cursor + static_cast<size_t>(prefillBatchCap));
@@ -381,11 +692,14 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
         );
 
         int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-        if (rc != 0) {
+        if (rc != 0 || hasAnyRpcFailed()) {
             llama_batch_ext_free(batch);
             llama_memory_clear(llama_get_memory(ctx_), false);
             cachedTokens_.clear();
-            stats.error = "llama_process prefill failed with code " + std::to_string(rc);
+            stats.error = hasAnyRpcFailed()
+                ? "RPC_WORKER_FAILED: Worker disconnected during distributed prefill"
+                : ("llama_process prefill failed with code " + std::to_string(rc));
+            lastError_ = stats.error;
             return stats;
         }
 
@@ -400,7 +714,6 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     auto tAfterPrefill = std::chrono::steady_clock::now();
     stats.ttftMs = std::chrono::duration<double, std::milli>(tAfterPrefill - tStart).count();
 
-    // Configure sampler chain
     llama_sampler* sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(
         sampler,
@@ -414,10 +727,17 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
 
     std::string pendingUtf8;
     int32_t generated = 0;
+    bool rpcFailedMidDecode = false;
 
     for (int32_t step = 0; step < targetGen; ++step) {
         if (abortRequested_.load()) break;
         if (static_cast<int32_t>(cachedTokens_.size()) >= nCtx_ - 4) break;
+
+        int64_t cooldownMs = thermalCooldownMs_.load(std::memory_order_relaxed);
+        if (cooldownMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(cooldownMs));
+            if (abortRequested_.load()) break;
+        }
 
         llama_token nextId = llama_sampler_sample(sampler, ctx_, -1);
         llama_sampler_accept(sampler, nextId);
@@ -430,8 +750,9 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
         int32_t pieceLen = llama_token_to_piece(vocab, nextId, pieceBuf, sizeof(pieceBuf), 0, false);
         if (pieceLen > 0) {
             std::string rawPiece(pieceBuf, static_cast<size_t>(pieceLen));
-            // Stop cleanly if model emits literal ChatML end tags
-            if (rawPiece == "<|im_end|>" || rawPiece == "<|endoftext|>" || rawPiece == "<end_of_turn>") {
+            if (rawPiece == "<|im_end|>" || rawPiece == "<|endoftext|>" ||
+                rawPiece == "<end_of_turn>" || rawPiece == "<turn|>" ||
+                rawPiece == "<|eot_id|>") {
                 break;
             }
             pendingUtf8.append(rawPiece);
@@ -453,11 +774,11 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
             if (!keepGoing) break;
         }
 
-        // Decode next token into KV cache for subsequent steps
         fillBatchRange(batch, &nextId, 1, pos, true);
         int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-        if (rc != 0) {
-            LLOGE("llama_process decode returned %d at pos=%d", rc, pos);
+        if (rc != 0 || hasAnyRpcFailed()) {
+            rpcFailedMidDecode = hasAnyRpcFailed();
+            LLOGE("llama_process decode returned %d at pos=%d (rpcFailed=%d)", rc, pos, rpcFailedMidDecode ? 1 : 0);
             break;
         }
     }
@@ -469,7 +790,13 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     llama_sampler_free(sampler);
     llama_batch_ext_free(batch);
 
-    stats.success = true;
+    if (rpcFailedMidDecode) {
+        stats.success = false;
+        stats.error = "RPC_WORKER_FAILED: Worker disconnected during token generation";
+        lastError_ = stats.error;
+    } else {
+        stats.success = true;
+    }
     stats.generatedTokens = generated;
     stats.totalKvUsed = static_cast<int32_t>(cachedTokens_.size());
     return stats;

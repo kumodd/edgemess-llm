@@ -19,6 +19,7 @@ import com.edgemesh.llm.EdgeMeshApplication
 import com.edgemesh.llm.MainActivity
 import com.edgemesh.llm.R
 import com.edgemesh.llm.model.DeviceRole
+import com.edgemesh.llm.model.NodeConnectionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -69,8 +70,13 @@ class WorkerForegroundService : Service() {
         observeJob?.cancel()
         observeJob = scope.launch {
             app.workerEngine.state.collectLatest { st ->
+                if (!st.isSessionActive && !st.isAutoReconnecting && st.connectionState == NodeConnectionState.DISCONNECTED) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return@collectLatest
+                }
                 val title = when {
-                    st.isAutoReconnecting -> "EdgeMesh Worker • Reconnecting…"
+                    st.isAutoReconnecting -> "EdgeMesh Worker • Reconnecting (${st.reconnectAttempt}/${st.maxReconnectAttempts})"
                     st.assignment != null -> "EdgeMesh Worker • ${st.assignment.layerLabel} Online"
                     else -> "EdgeMesh Worker Active"
                 }
@@ -89,7 +95,10 @@ class WorkerForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val app = application as EdgeMeshApplication
-        if (app.sessionStore.read().activeRole == DeviceRole.WORKER) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val canStartFgsFromBg = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            (pm?.isIgnoringBatteryOptimizations(packageName) == true)
+        if (app.sessionStore.read().activeRole == DeviceRole.WORKER && canStartFgsFromBg) {
             // Ensure service revives immediately on OEM skins that aggressively kill tasks swiped from Recents
             val restartIntent = Intent(applicationContext, WorkerForegroundService::class.java)
             val pending = PendingIntent.getForegroundService(
@@ -189,8 +198,7 @@ class WorkerForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, WorkerForegroundService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            runCatching { context.stopService(Intent(context, WorkerForegroundService::class.java)) }
         }
     }
 }

@@ -2,16 +2,19 @@ package com.edgemesh.llm.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -91,50 +94,48 @@ fun ClusterDynamicSummaryCard(
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-        border = BorderStroke(
-            1.dp,
-            if (recommendation.addingDeviceIncreasesLatency && !recommendation.latencyWarningMessage.isNullOrBlank()) {
-                tokens.thermalAmber.copy(alpha = 0.7f)
-            } else {
-                tokens.borderSubtle
-            }
-        ),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         shape = RoundedCornerShape(16.dp)
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Dynamic Multi-Phone Cluster",
+                    text = "Multi-Phone Cluster",
                     style = MaterialTheme.typography.titleSmall,
-                    color = tokens.textPrimary
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Surface(
                     color = tokens.meshGreenDim,
-                    shape = RoundedCornerShape(8.dp)
+                    shape = CircleShape
                 ) {
                     Text(
-                        text = "Recommended: ${recommendation.recommendedClusterSize} Phone${if (recommendation.recommendedClusterSize == 1) "" else "s"}",
+                        text = "Ideal: ${recommendation.recommendedClusterSize} Phone${if (recommendation.recommendedClusterSize == 1) "" else "s"}",
                         style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = tokens.meshGreen,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }
 
-            // Row 1: Discovered | Connected | Active | Idle | Offline
+            // Row 1: Found | Linked | Active | Idle | Offline
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                CountStatChip("Discovered", health.discoveredCount.toString(), tokens.pipelineCyan, Modifier.weight(1f))
-                CountStatChip("Connected", health.connectedCount.toString(), tokens.textPrimary, Modifier.weight(1f))
+                CountStatChip("Found", health.discoveredCount.toString(), tokens.textPrimary, Modifier.weight(1f))
+                CountStatChip("Linked", health.connectedCount.toString(), tokens.textPrimary, Modifier.weight(1f))
                 CountStatChip("Active", health.activeNodeCount.toString(), tokens.meshGreen, Modifier.weight(1f))
-                CountStatChip("Idle", health.idleNodeCount.toString(), tokens.workerViolet, Modifier.weight(1f))
+                CountStatChip("Idle", health.idleNodeCount.toString(), tokens.textSecondary, Modifier.weight(1f))
                 CountStatChip(
                     "Offline",
                     health.disconnectedCount.toString(),
@@ -143,23 +144,29 @@ fun ClusterDynamicSummaryCard(
                 )
             }
 
-            // Row 2: Current Cluster Size vs Max + Pooled RAM + Est Speed
+            // Row 2: Active Cluster Size vs Max + Pooled RAM + Est Speed (weight(1f) prevents vertical wrapping)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Cluster Size: ${health.activeNodeCount} / ${config.maxDevices} max • Free RAM: ${ShardPlanner.formatGb(health.totalClusterRamBytes)}",
+                    text = "Size ${health.activeNodeCount}/${config.maxDevices} · Free RAM ${ShardPlanner.formatGb(health.totalClusterRamBytes)}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = tokens.pipelineCyan
+                    color = tokens.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 if (recommendation.predictedTokensPerSec > 0.0) {
                     Text(
                         text = "~${"%.1f".format(recommendation.predictedTokensPerSec)} tok/s",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = tokens.meshGreen
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.meshGreen,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -175,8 +182,7 @@ fun ClusterDynamicSummaryCard(
             if (!recommendation.latencyWarningMessage.isNullOrBlank()) {
                 Surface(
                     color = tokens.thermalAmberDim.copy(alpha = 0.75f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, tokens.thermalAmber.copy(alpha = 0.65f))
+                    shape = RoundedCornerShape(12.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -204,18 +210,22 @@ fun ClusterDynamicSummaryCard(
             if (!config.autoSelectOptimalDevices && health.connectedCount > 1 &&
                 health.activeNodeCount != recommendation.recommendedClusterSize
             ) {
-                OutlinedButton(
+                Button(
                     onClick = onApplyRecommended,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(38.dp),
-                    border = BorderStroke(1.dp, tokens.meshGreen),
-                    shape = RoundedCornerShape(10.dp)
+                        .heightIn(min = 40.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = tokens.surfaceElevated,
+                        contentColor = tokens.textPrimary
+                    ),
+                    shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(
                         text = "Use Recommended Cluster (${recommendation.recommendedClusterSize} Phones)",
                         style = MaterialTheme.typography.labelMedium,
-                        color = tokens.meshGreen
+                        color = tokens.textPrimary,
+                        maxLines = 1
                     )
                 }
             }
@@ -284,10 +294,10 @@ fun ClusterScalingControlsCard(
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-        border = BorderStroke(1.dp, tokens.borderSubtle),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         shape = RoundedCornerShape(16.dp)
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -296,22 +306,24 @@ fun ClusterScalingControlsCard(
                     onClick = onScanDevices,
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp),
-                    border = BorderStroke(1.dp, tokens.pipelineCyan),
-                    shape = RoundedCornerShape(10.dp)
+                        .heightIn(min = 42.dp),
+                    border = BorderStroke(0.5.dp, tokens.borderStrong),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Radar,
                         contentDescription = null,
-                        tint = tokens.pipelineCyan,
+                        tint = tokens.textPrimary,
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (isDiscovering) "Scanning Peers…" else "Scan for Devices",
+                        text = if (isDiscovering) "Scanning…" else "Scan Devices",
                         style = MaterialTheme.typography.labelMedium,
-                        color = tokens.pipelineCyan,
-                        maxLines = 1
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -320,20 +332,22 @@ fun ClusterScalingControlsCard(
                         onClick = onSpawnDemoPhone,
                         modifier = Modifier
                             .weight(1f)
-                            .height(42.dp),
+                            .heightIn(min = 42.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = tokens.workerViolet,
-                            contentColor = Color.White
+                            containerColor = tokens.primaryAction,
+                            contentColor = tokens.onPrimaryAction
                         ),
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(
                             text = "Add Demo Phone",
                             style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -347,12 +361,12 @@ fun ClusterScalingControlsCard(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
-                        text = "Automatic Optimal Device Selection",
+                        text = "Automatic Optimal Selection",
                         style = MaterialTheme.typography.labelLarge,
                         color = tokens.textPrimary
                     )
                     Text(
-                        text = "Benchmarks RAM & hop RTT; keeps slower/excess phones in Idle Standby",
+                        text = "Benchmarks RAM & hop RTT; keeps slower phones in standby",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textMuted
                     )
@@ -361,27 +375,29 @@ fun ClusterScalingControlsCard(
                     checked = config.autoSelectOptimalDevices,
                     onCheckedChange = onAutoSelectChanged,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color(0xFF052E16),
-                        checkedTrackColor = tokens.meshGreen
+                        checkedThumbColor = tokens.onPrimaryAction,
+                        checkedTrackColor = tokens.primaryAction,
+                        uncheckedThumbColor = tokens.textSecondary,
+                        uncheckedTrackColor = tokens.surfaceElevated
                     )
                 )
             }
 
-            // Configurable Maximum Device Count (Min 2, Target 5, Initial Max 15, Expandable)
+            // Configurable Maximum Device Count
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Max Active Inference Phones: ${config.maxDevices}",
+                            text = "Max Active Phones: ${config.maxDevices}",
                             style = MaterialTheme.typography.labelLarge,
                             color = tokens.textPrimary
                         )
                         Text(
-                            text = "Min ${config.minDevices} • Default target ${config.recommendedTargetDevices} • Range 2–$upper",
+                            text = "Min ${config.minDevices} · Target ${config.recommendedTargetDevices} · Range 2–$upper",
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.textMuted
                         )
@@ -389,7 +405,7 @@ fun ClusterScalingControlsCard(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilledTonalIconButton(
                             onClick = { onMaxDevicesChanged((config.maxDevices - 1).coerceAtLeast(2)) },
@@ -411,7 +427,7 @@ fun ClusterScalingControlsCard(
                             modifier = Modifier.size(32.dp),
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
                                 containerColor = tokens.surfaceElevated,
-                                contentColor = tokens.meshGreen
+                                contentColor = tokens.textPrimary
                             )
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = "Increase max devices", modifier = Modifier.size(16.dp))
@@ -424,30 +440,35 @@ fun ClusterScalingControlsCard(
                     onValueChange = { v -> onMaxDevicesChanged(v.roundToInt().coerceIn(2, upper)) },
                     valueRange = 2f..upper.toFloat(),
                     colors = SliderDefaults.colors(
-                        thumbColor = tokens.meshGreen,
-                        activeTrackColor = tokens.meshGreen,
+                        thumbColor = tokens.primaryAction,
+                        activeTrackColor = tokens.primaryAction,
                         inactiveTrackColor = tokens.surfaceElevated
                     )
                 )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "More phones expand pooled RAM; extra hops add RTT.",
                         style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textMuted
+                        color = tokens.textMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     TextButton(
                         onClick = onExpandCeiling,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Text(
                             text = "Raise Limit (+10)",
                             style = MaterialTheme.typography.labelSmall,
-                            color = tokens.pipelineCyan
+                            color = tokens.textPrimary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -469,25 +490,25 @@ fun DiscoveredPeerItemCard(
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-        border = BorderStroke(1.dp, tokens.pipelineCyan.copy(alpha = 0.45f)),
+        border = BorderStroke(0.5.dp, tokens.borderSubtle),
         shape = RoundedCornerShape(14.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
-                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Smartphone,
                     contentDescription = null,
-                    tint = tokens.pipelineCyan,
+                    tint = tokens.textSecondary,
                     modifier = Modifier.size(20.dp)
                 )
                 Column {
@@ -500,9 +521,9 @@ fun DiscoveredPeerItemCard(
                     )
                     val metaText = buildString {
                         append(peer.sourceLabel)
-                        if (peer.address.isNotBlank()) append(" • ${peer.address}")
-                        if (peer.advertisedRamBytes > 0L) append(" • ${ShardPlanner.formatGb(peer.advertisedRamBytes)}")
-                        if (peer.advertisedGflops > 0.0) append(" • ${"%.1f".format(peer.advertisedGflops)} GF")
+                        if (peer.address.isNotBlank()) append(" · ${peer.address}")
+                        if (peer.advertisedRamBytes > 0L) append(" · ${ShardPlanner.formatGb(peer.advertisedRamBytes)}")
+                        if (peer.advertisedGflops > 0.0) append(" · ${"%.1f".format(peer.advertisedGflops)} GF")
                     }
                     Text(
                         text = metaText,
@@ -515,17 +536,17 @@ fun DiscoveredPeerItemCard(
             }
             Button(
                 onClick = onConnectClick,
-                modifier = Modifier.height(36.dp),
+                modifier = Modifier.heightIn(min = 36.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = tokens.pipelineCyan,
-                    contentColor = Color(0xFF082F49)
+                    containerColor = tokens.primaryAction,
+                    contentColor = tokens.onPrimaryAction
                 ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                shape = RoundedCornerShape(10.dp)
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                shape = RoundedCornerShape(18.dp)
             ) {
                 Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Connect", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, softWrap = false)
+                Text("Connect", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, softWrap = false)
             }
         }
     }
@@ -568,24 +589,19 @@ fun DynamicClusterNodeCard(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
         border = BorderStroke(
-            1.dp,
-            when {
-                disconnected -> tokens.faultRed
-                isIdle -> tokens.workerViolet.copy(alpha = 0.5f)
-                node.shardVerifiedSha256 -> tokens.meshGreen.copy(alpha = 0.55f)
-                else -> tokens.borderSubtle
-            }
+            0.5.dp,
+            if (disconnected) tokens.faultRed.copy(alpha = 0.45f) else tokens.borderSubtle
         ),
-        shape = RoundedCornerShape(15.dp)
+        shape = RoundedCornerShape(16.dp)
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -595,8 +611,8 @@ fun DynamicClusterNodeCard(
                         tint = when {
                             disconnected -> tokens.faultRed
                             node.role == DeviceRole.PRIMARY -> tokens.meshGreen
-                            isIdle -> tokens.workerViolet
-                            else -> tokens.pipelineCyan
+                            isIdle -> tokens.textMuted
+                            else -> tokens.textPrimary
                         },
                         modifier = Modifier.size(20.dp)
                     )
@@ -608,14 +624,14 @@ fun DynamicClusterNodeCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val roleTag = if (node.role == DeviceRole.PRIMARY) "Primary Orchestrator" else "Worker"
+                        val roleTag = if (node.role == DeviceRole.PRIMARY) "Primary" else "Worker"
                         val layerTag = when {
-                            isIdle -> "0 Layers (Standby)"
+                            isIdle -> "Standby (0L)"
                             node.shardAssignment != null -> node.shardAssignment.layerLabel
                             else -> "Pending Split"
                         }
                         Text(
-                            text = "$roleTag • $layerTag • ${node.hostAddress}",
+                            text = "$roleTag · $layerTag · ${node.hostAddress}",
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.textMuted,
                             maxLines = 1,
@@ -624,14 +640,15 @@ fun DynamicClusterNodeCard(
                     }
                 }
 
-                Surface(color = badgeBg, shape = RoundedCornerShape(8.dp)) {
+                Surface(color = badgeBg, shape = CircleShape) {
                     Text(
                         text = badgeText,
                         style = MaterialTheme.typography.labelSmall,
                         color = badgeColor,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        maxLines = 1
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -640,53 +657,106 @@ fun DynamicClusterNodeCard(
             Text(
                 text = "Workload: ${node.workloadSummary}",
                 style = MaterialTheme.typography.labelSmall,
-                color = if (isIdle) tokens.workerViolet else tokens.pipelineCyan,
+                color = tokens.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
 
-            // Hardware & Network Metrics Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                NodeMiniStat(
-                    icon = Icons.Rounded.Memory,
-                    label = "${ShardPlanner.formatGb(cap.availableRamBytes)} / ${ShardPlanner.formatGb(cap.totalRamBytes)}",
-                    tint = tokens.textMuted
-                )
-                NodeMiniStat(
-                    icon = Icons.Rounded.Speed,
-                    label = if (node.role == DeviceRole.PRIMARY) {
-                        "${"%.1f".format(cap.benchmarkGflops)} GF"
-                    } else {
-                        "${"%.1f".format(node.effectiveNetworkLatencyMs)}ms • ${"%.0f".format(node.effectiveThroughputMbps)}Mbps"
-                    },
-                    tint = tokens.pipelineCyan
-                )
-                NodeMiniStat(
-                    icon = Icons.Rounded.BatteryStd,
-                    label = "${tel?.batteryPercent ?: cap.batteryPercent}%",
-                    tint = if ((tel?.batteryPercent ?: cap.batteryPercent) < 15) tokens.faultRed else tokens.meshGreen
-                )
-                NodeMiniStat(
-                    icon = Icons.Rounded.Thermostat,
-                    label = "${"%.1f".format(tel?.batteryTempCelsius ?: cap.batteryTempCelsius)}°C",
-                    tint = thermalColor
+            // Tidy 2-row Hardware & Network Metrics (prevents overlapping stats or clipped battery)
+            val liveAvailRam = (tel?.availableRamBytes?.takeIf { it > 0L } ?: cap.availableRamBytes)
+                .coerceIn(0L, cap.totalRamBytes.coerceAtLeast(1L))
+            val usedRamBytes = (cap.totalRamBytes - liveAvailRam).coerceAtLeast(0L)
+            val safeDeviceBudget = ShardPlanner.safePhysicalRamBudgetBytes(node.role, liveAvailRam)
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        NodeMiniStat(
+                            icon = Icons.Rounded.Memory,
+                            label = "${ShardPlanner.formatGb(liveAvailRam)} free / ${ShardPlanner.formatGb(cap.totalRamBytes)}",
+                            tint = tokens.textSecondary
+                        )
+                    }
+                    NodeMiniStat(
+                        icon = Icons.Rounded.Speed,
+                        label = if (node.role == DeviceRole.PRIMARY) {
+                            "${"%.1f".format(cap.benchmarkGflops)} GF"
+                        } else {
+                            "${"%.0f".format(node.effectiveNetworkLatencyMs)}ms · ${"%.0f".format(node.effectiveThroughputMbps)} Mbps"
+                        },
+                        tint = tokens.textSecondary
+                    )
+                }
+
+                val totalRamFloat = cap.totalRamBytes.coerceAtLeast(1L).toFloat()
+                val usedRatio = (usedRamBytes.toFloat() / totalRamFloat).coerceIn(0f, 1f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Used ${ShardPlanner.formatGb(usedRamBytes)} · Cap ${ShardPlanner.formatGb(safeDeviceBudget)} (${(usedRatio * 100).toInt()}%)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    NodeMiniStat(
+                        icon = Icons.Rounded.BatteryStd,
+                        label = "${tel?.batteryPercent ?: cap.batteryPercent}%",
+                        tint = if ((tel?.batteryPercent ?: cap.batteryPercent) < 15) tokens.faultRed else tokens.textSecondary
+                    )
+                    NodeMiniStat(
+                        icon = Icons.Rounded.Thermostat,
+                        label = "${"%.1f".format(tel?.batteryTempCelsius ?: cap.batteryTempCelsius)}°C",
+                        tint = thermalColor
+                    )
+                }
+
+                LinearProgressIndicator(
+                    progress = { usedRatio },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = if (usedRatio > 0.85f) tokens.thermalAmber else tokens.textSecondary,
+                    trackColor = tokens.surfaceElevated
                 )
             }
 
             if (showRamBar && node.shardAssignment != null && !isIdle) {
                 val estRam = node.shardAssignment.estimatedRamBytes
-                val safeCap = (cap.availableRamBytes - ShardPlanner.OS_HEADROOM_RESERVE_BYTES).coerceAtLeast(512_000_000L)
-                val ratio = (estRam.toFloat() / safeCap.toFloat()).coerceIn(0f, 1.15f)
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Shard RAM vs Safe Device Budget", style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
+                val safeCap = safeDeviceBudget.coerceAtLeast(1L)
+                val ratio = (estRam.toFloat() / safeCap.toFloat()).coerceIn(0f, 1.25f)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = "${ShardPlanner.formatGb(estRam)} / ${ShardPlanner.formatGb(safeCap)}",
+                            text = "Model Allocation vs Safe Cap",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (ratio <= 1f) tokens.meshGreen else tokens.thermalAmber
+                            color = tokens.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${ShardPlanner.formatGb(estRam)} / ${ShardPlanner.formatGb(safeDeviceBudget)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            softWrap = false,
+                            color = when {
+                                estRam > safeDeviceBudget -> tokens.faultRed
+                                ratio >= 0.82f -> tokens.thermalAmber
+                                else -> tokens.meshGreen
+                            }
                         )
                     }
                     LinearProgressIndicator(
@@ -695,7 +765,11 @@ fun DynamicClusterNodeCard(
                             .fillMaxWidth()
                             .height(5.dp)
                             .clip(RoundedCornerShape(4.dp)),
-                        color = if (ratio <= 1f) tokens.meshGreen else tokens.thermalAmber,
+                        color = when {
+                            estRam > safeDeviceBudget -> tokens.faultRed
+                            ratio >= 0.82f -> tokens.thermalAmber
+                            else -> tokens.meshGreen
+                        },
                         trackColor = tokens.surfaceElevated
                     )
                 }
@@ -708,14 +782,14 @@ fun DynamicClusterNodeCard(
                     progress = { node.transferProgress.coerceIn(0f, 1f) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(6.dp)
+                        .height(5.dp)
                         .clip(RoundedCornerShape(4.dp)),
-                    color = tokens.pipelineCyan,
+                    color = tokens.primaryAction,
                     trackColor = tokens.surfaceElevated
                 )
             }
 
-            // Per-device Controls: Details | Set Idle / Activate | Disconnect
+            // Per-device Controls: Details | Activate / Standby | Disconnect
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -724,12 +798,12 @@ fun DynamicClusterNodeCard(
                     onClick = onViewDetails,
                     modifier = Modifier
                         .weight(1f)
-                        .height(36.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    border = BorderStroke(1.dp, tokens.borderStrong),
-                    shape = RoundedCornerShape(9.dp)
+                        .heightIn(min = 38.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    border = BorderStroke(0.5.dp, tokens.borderStrong),
+                    shape = RoundedCornerShape(10.dp)
                 ) {
-                    Icon(Icons.Rounded.Info, contentDescription = null, tint = tokens.pipelineCyan, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Rounded.Info, contentDescription = null, tint = tokens.textSecondary, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Details", style = MaterialTheme.typography.labelSmall, color = tokens.textPrimary, softWrap = false)
                 }
@@ -739,38 +813,41 @@ fun DynamicClusterNodeCard(
                         onClick = onToggleParticipation,
                         modifier = Modifier
                             .weight(1.1f)
-                            .height(36.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        border = BorderStroke(1.dp, if (isIdle) tokens.meshGreen else tokens.workerViolet),
-                        shape = RoundedCornerShape(9.dp)
+                            .heightIn(min = 38.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        border = BorderStroke(0.5.dp, tokens.borderStrong),
+                        shape = RoundedCornerShape(10.dp)
                     ) {
                         Icon(
                             imageVector = if (isIdle) Icons.Rounded.PlayCircleOutline else Icons.Rounded.PauseCircleOutline,
                             contentDescription = null,
-                            tint = if (isIdle) tokens.meshGreen else tokens.workerViolet,
+                            tint = if (isIdle) tokens.meshGreen else tokens.textSecondary,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
                             text = if (isIdle) "Activate" else "Set Idle",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isIdle) tokens.meshGreen else tokens.workerViolet,
+                            color = if (isIdle) tokens.meshGreen else tokens.textPrimary,
                             softWrap = false
                         )
                     }
 
-                    OutlinedButton(
+                    Button(
                         onClick = onDisconnect,
                         modifier = Modifier
                             .weight(1.1f)
-                            .height(36.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        border = BorderStroke(1.dp, tokens.faultRed.copy(alpha = 0.65f)),
-                        shape = RoundedCornerShape(9.dp)
+                            .heightIn(min = 38.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = tokens.faultRedDim,
+                            contentColor = tokens.faultRed
+                        ),
+                        shape = RoundedCornerShape(10.dp)
                     ) {
-                        Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = tokens.faultRed, modifier = Modifier.size(14.dp))
+                        Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Disconnect", style = MaterialTheme.typography.labelSmall, color = tokens.faultRed, softWrap = false)
+                        Text("Drop", style = MaterialTheme.typography.labelSmall, softWrap = false)
                     }
                 }
             }

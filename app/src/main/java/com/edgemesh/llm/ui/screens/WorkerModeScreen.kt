@@ -4,25 +4,33 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
@@ -35,6 +43,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -54,12 +63,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.edgemesh.llm.cluster.ShardPlanner
 import com.edgemesh.llm.cluster.WorkerNodeEngine
@@ -79,7 +90,8 @@ fun WorkerModeScreen(
     onConnectViaUri: (String) -> Unit,
     onConnectManual: (host: String, pin: String, clusterId: String, port: Int) -> Unit,
     onConnectWifiDirectPeer: (String) -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    onToggleTheme: () -> Unit = {}
 ) {
     val tokens = EdgeMeshThemeTokens.colors
     val clipboard = LocalClipboardManager.current
@@ -107,35 +119,45 @@ fun WorkerModeScreen(
     Scaffold(
         containerColor = tokens.background,
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "Supporting Device (Worker)",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = tokens.textPrimary
-                        )
-                        Text(
-                            text = if (isPaired) "Foreground Engine Active • TLS 1.3" else "Join a nearby Primary cluster",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isPaired) tokens.meshGreen else tokens.pipelineCyan
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBackHome) {
-                        Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = tokens.textPrimary)
-                    }
-                },
-                actions = {
-                    if (!isPaired) {
-                        IconButton(onClick = onRefreshDiscovery) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Scan", tint = tokens.pipelineCyan)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = "Worker Mode",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = if (isPaired) "Foreground Engine Active · TLS 1.3" else "Join a nearby Primary cluster",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.textMuted
+                            )
                         }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = tokens.background)
-            )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBackHome) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = tokens.textPrimary)
+                        }
+                    },
+                    actions = {
+                        if (!isPaired) {
+                            IconButton(onClick = onRefreshDiscovery) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "Scan", tint = tokens.textSecondary)
+                            }
+                        }
+                        IconButton(onClick = onToggleTheme) {
+                            Icon(
+                                imageVector = if (tokens.isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                contentDescription = if (tokens.isDark) "Switch to Light Mode" else "Switch to Dark Mode",
+                                tint = tokens.textSecondary
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = tokens.background)
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = tokens.borderSubtle.copy(alpha = 0.65f))
+            }
         }
     ) { innerPadding ->
         Column(
@@ -143,48 +165,104 @@ fun WorkerModeScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             if (isPaired) {
-                // Active Supporting Node Dashboard (Minimal Interaction per BRD 4.2)
+                // Active Supporting Node Dashboard
                 Card(
                     colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-                    border = BorderStroke(1.dp, tokens.meshGreen.copy(alpha = 0.65f)),
-                    shape = RoundedCornerShape(16.dp)
+                    border = BorderStroke(0.5.dp, tokens.borderSubtle),
+                    shape = RoundedCornerShape(20.dp)
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val isStandby = workerState.assignment == null && !workerState.isGenerating
+                            val headerLabel = when {
+                                workerState.isAutoReconnecting ->
+                                    "Reconnecting (${workerState.reconnectAttempt}/${workerState.maxReconnectAttempts})"
+                                workerState.isGenerating && workerState.inferencePhase == "PREFILL" ->
+                                    "PREFILLING"
+                                workerState.isGenerating ->
+                                    "GENERATING"
+                                isStandby && workerState.connectionState == NodeConnectionState.AUTHENTICATED ->
+                                    "IDLE STANDBY"
+                                else -> workerState.connectionState.name
+                            }
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
                                     contentDescription = null,
-                                    tint = if (workerState.isAutoReconnecting) tokens.thermalAmber else tokens.meshGreen
+                                    tint = if (workerState.isAutoReconnecting) tokens.thermalAmber else tokens.meshGreen,
+                                    modifier = Modifier.size(20.dp)
                                 )
                                 Text(
-                                    text = if (workerState.isAutoReconnecting) "RECONNECTING (#${workerState.reconnectAttempt})" else workerState.connectionState.name,
+                                    text = headerLabel,
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = if (workerState.isAutoReconnecting) tokens.thermalAmber else tokens.meshGreen
+                                    color = if (workerState.isGenerating) tokens.meshGreen else tokens.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Surface(color = tokens.pipelineCyanDim, shape = RoundedCornerShape(8.dp)) {
+                            val layerPill = workerState.assignment?.let { a ->
+                                "${a.layerLabel} · ${a.layerCount}L"
+                            } ?: "0 Layers (Standby)"
+                            Surface(color = tokens.surfaceElevated, shape = CircleShape) {
                                 Text(
-                                    text = workerState.assignment?.layerLabel ?: "Awaiting Plan",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = tokens.pipelineCyan,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    text = layerPill,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.textSecondary,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
                                 )
+                            }
+                        }
+
+                        val activeAssignment = workerState.assignment
+                        if (workerState.assignedModelName.isNotBlank() || activeAssignment != null) {
+                            Surface(
+                                color = tokens.surfaceElevated,
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = workerState.assignedModelName.ifBlank { "Distributed Model" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tokens.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (activeAssignment != null) {
+                                        Text(
+                                            text = "Hosting ${activeAssignment.layerLabel} (${activeAssignment.layerCount} layers) · Est. ${ShardPlanner.formatGb(activeAssignment.estimatedRamBytes)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = tokens.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
 
                         Text(
                             text = workerState.statusMessage,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.textPrimary
+                            color = tokens.textSecondary
                         )
 
                         if (workerState.connectionState == NodeConnectionState.RECEIVING_SHARD) {
@@ -192,33 +270,95 @@ fun WorkerModeScreen(
                                 progress = { workerState.transferProgress.coerceIn(0f, 1f) },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(8.dp),
-                                color = tokens.pipelineCyan,
+                                    .height(6.dp)
+                                    .clip(CircleShape),
+                                color = tokens.primaryAction,
+                                trackColor = tokens.surfaceElevated
+                            )
+                        } else if (workerState.isGenerating) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .clip(CircleShape),
+                                color = tokens.meshGreen,
                                 trackColor = tokens.surfaceElevated
                             )
                         }
 
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             WorkerStatTile(
-                                label = "TOKENS RUN",
-                                value = workerState.tokensProcessed.toString(),
-                                accent = tokens.meshGreen,
-                                modifier = Modifier.weight(1f)
+                                label = "TOKENS",
+                                value = if (workerState.isGenerating) {
+                                    "+${workerState.currentTurnTokens}"
+                                } else {
+                                    workerState.tokensProcessed.toString()
+                                },
+                                accent = if (workerState.isGenerating) tokens.meshGreen else tokens.textPrimary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
                             )
                             WorkerStatTile(
-                                label = "LOCAL KV-CACHE",
+                                label = "SPEED",
+                                value = "${"%.1f".format(workerState.clusterTps)} t/s",
+                                accent = if (workerState.isGenerating && workerState.clusterTps > 0.0) tokens.meshGreen else tokens.textPrimary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            )
+                            WorkerStatTile(
+                                label = "KV CACHE",
                                 value = "${workerState.kvCachedTokens}/${workerState.kvMaxTokens}",
-                                accent = tokens.pipelineCyan,
-                                modifier = Modifier.weight(1f)
+                                accent = tokens.textPrimary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            WorkerStatTile(
+                                label = "STEP MS",
+                                value = if (workerState.lastForwardMs >= 100.0) {
+                                    "${"%.0f".format(workerState.lastForwardMs)} ms"
+                                } else {
+                                    "${"%.1f".format(workerState.lastForwardMs)} ms"
+                                },
+                                accent = tokens.textPrimary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
                             )
                             WorkerStatTile(
-                                label = "FORWARD MS",
-                                value = "${"%.1f".format(workerState.lastForwardMs)}",
-                                accent = tokens.workerViolet,
-                                modifier = Modifier.weight(1f)
+                                label = "RPC I/O",
+                                value = formatWorkerBytes(workerState.rpcBytesTransferred),
+                                accent = if (workerState.activeRpcStreams > 0) tokens.meshGreen else tokens.textPrimary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            )
+                            WorkerStatTile(
+                                label = "APP RAM",
+                                value = if (workerState.workerRssBytes > 0L) {
+                                    ShardPlanner.formatGb(workerState.workerRssBytes)
+                                } else {
+                                    "—"
+                                },
+                                accent = tokens.textPrimary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
                             )
                         }
 
@@ -229,98 +369,102 @@ fun WorkerModeScreen(
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Icon(Icons.Rounded.BatteryStd, contentDescription = null, tint = tokens.meshGreen, modifier = Modifier.size(16.dp))
-                                    Text("${t.batteryPercent}%", style = MaterialTheme.typography.labelMedium, color = tokens.textPrimary)
+                                    Text("${t.batteryPercent}%", style = MaterialTheme.typography.labelMedium, color = tokens.textSecondary)
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Icon(Icons.Rounded.Thermostat, contentDescription = null, tint = tokens.thermalAmber, modifier = Modifier.size(16.dp))
-                                    Text("${"%.1f".format(t.batteryTempCelsius)}°C (${t.thermalStatus})", style = MaterialTheme.typography.labelMedium, color = tokens.textPrimary)
+                                    Text("${"%.1f".format(t.batteryTempCelsius)}°C (${t.thermalStatus})", style = MaterialTheme.typography.labelMedium, color = tokens.textSecondary)
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Icon(Icons.Rounded.Memory, contentDescription = null, tint = tokens.pipelineCyan, modifier = Modifier.size(16.dp))
-                                    Text("Free ${ShardPlanner.formatGb(t.availableRamBytes)}", style = MaterialTheme.typography.labelMedium, color = tokens.textPrimary)
+                                    Icon(Icons.Rounded.Memory, contentDescription = null, tint = tokens.textSecondary, modifier = Modifier.size(16.dp))
+                                    Text("Free ${ShardPlanner.formatGb(t.availableRamBytes)}", style = MaterialTheme.typography.labelMedium, color = tokens.textSecondary)
                                 }
                             }
                         }
 
                         if (workerState.verifiedSha256.isNotBlank()) {
                             Text(
-                                text = "SHA-256 Verified: ${workerState.verifiedSha256.take(24)}… • mmap ${workerState.mmapBytes / 1024} KB",
+                                text = "SHA-256: ${workerState.verifiedSha256.take(24)}… · mmap ${workerState.mmapBytes / 1024} KB",
                                 style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
                                 color = tokens.textMuted
                             )
                         }
 
                         Surface(
-                            color = tokens.surfaceElevated,
-                            shape = RoundedCornerShape(10.dp)
+                            color = tokens.surfaceChrome,
+                            shape = RoundedCornerShape(12.dp)
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(10.dp),
+                                    .padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Icon(Icons.Rounded.Bolt, contentDescription = null, tint = tokens.meshGreen, modifier = Modifier.size(18.dp))
                                 Text(
-                                    text = "WakeLock & Low-Latency Wi-Fi Lock active. Keep screen off or docked—no interaction needed.",
+                                    text = "WakeLock & low-latency Wi-Fi lock active. You can lock the screen—no interaction needed.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = tokens.textMuted
+                                    color = tokens.textSecondary
                                 )
                             }
                         }
 
-                        OutlinedButton(
+                        Button(
                             onClick = onDisconnect,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp),
-                            border = BorderStroke(1.dp, tokens.faultRed),
-                            shape = RoundedCornerShape(12.dp)
+                                .heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = tokens.faultRedDim,
+                                contentColor = tokens.faultRed
+                            ),
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
                         ) {
-                            Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = tokens.faultRed, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Leave Cluster Safely", color = tokens.faultRed, style = MaterialTheme.typography.titleSmall)
+                            Text("Leave Cluster", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
                         }
                     }
                 }
             } else {
-                // Discovery & Secure Pairing Form (FR-02, FR-03)
+                // Discovery & Secure Pairing Form
                 if (!workerState.errorMessage.isNullOrBlank()) {
                     Surface(
                         color = tokens.faultRedDim,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, tokens.faultRed)
+                        shape = RoundedCornerShape(14.dp)
                     ) {
                         Text(
                             text = workerState.errorMessage,
                             style = MaterialTheme.typography.bodySmall,
-                            color = tokens.textPrimary,
-                            modifier = Modifier.padding(12.dp)
+                            color = tokens.faultRed,
+                            modifier = Modifier.padding(14.dp)
                         )
                     }
                 }
 
-                // Zero-Touch Built-In Camera QR Scanner Card (Fastest Recommended Path)
+                // Zero-Touch Camera QR Scanner Card
                 Card(
                     colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-                    border = BorderStroke(1.5.dp, tokens.meshGreen.copy(alpha = 0.75f)),
-                    shape = RoundedCornerShape(16.dp)
+                    border = BorderStroke(0.5.dp, tokens.borderSubtle),
+                    shape = RoundedCornerShape(18.dp)
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = tokens.meshGreen, modifier = Modifier.size(24.dp))
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = tokens.textPrimary, modifier = Modifier.size(22.dp))
                             Column {
                                 Text(
-                                    text = "Instant QR Code Pairing",
+                                    text = "Instant QR Pairing",
                                     style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = tokens.textPrimary
                                 )
                                 Text(
-                                    text = "Scan the Primary phone's QR code to auto-configure IP, TLS 1.3 pin & SPAKE2 auth",
+                                    text = "Scan the Primary phone's QR code to auto-pair via TLS 1.3",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = tokens.pipelineCyan
+                                    color = tokens.textMuted
                                 )
                             }
                         }
@@ -328,16 +472,17 @@ fun WorkerModeScreen(
                             onClick = { showQrScanner = true },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(52.dp),
+                                .heightIn(min = 48.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.meshGreen,
-                                contentColor = Color(0xFF052E16)
+                                containerColor = tokens.primaryAction,
+                                contentColor = tokens.onPrimaryAction
                             ),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
                         ) {
-                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Scan Primary QR Code", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text("Scan Primary QR Code", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -345,13 +490,13 @@ fun WorkerModeScreen(
                 // Nearby Discovered Clusters
                 Card(
                     colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-                    border = BorderStroke(1.dp, tokens.borderSubtle),
+                    border = BorderStroke(0.5.dp, tokens.borderSubtle),
                     shape = RoundedCornerShape(16.dp)
                 ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Rounded.WifiFind, contentDescription = null, tint = tokens.pipelineCyan, modifier = Modifier.size(18.dp))
-                            Text("Nearby Discovered Clusters", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                            Icon(Icons.Rounded.WifiFind, contentDescription = null, tint = tokens.textSecondary, modifier = Modifier.size(18.dp))
+                            Text("Nearby Clusters", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
                         }
                         if (discoveredPeers.isEmpty()) {
                             Text(
@@ -372,8 +517,7 @@ fun WorkerModeScreen(
                                         }
                                     },
                                     color = tokens.surfaceElevated,
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, tokens.borderSubtle)
+                                    shape = RoundedCornerShape(12.dp)
                                 ) {
                                     Row(
                                         modifier = Modifier
@@ -384,12 +528,13 @@ fun WorkerModeScreen(
                                     ) {
                                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                             Text(peer.displayName, style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
-                                            Text("${peer.address} • ${peer.statusLabel}", style = MaterialTheme.typography.labelSmall, color = tokens.pipelineCyan)
+                                            Text("${peer.address} · ${peer.statusLabel}", style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
                                         }
                                         Text(
                                             text = "Select",
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = tokens.meshGreen,
+                                            color = tokens.textPrimary,
+                                            fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             softWrap = false
                                         )
@@ -400,16 +545,16 @@ fun WorkerModeScreen(
                     }
                 }
 
-                // Option A: Paste QR Pairing URI (full TLS 1.3 cert fingerprint pinning!)
+                // Option A: Paste QR Pairing URI
                 Card(
                     colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-                    border = BorderStroke(1.dp, tokens.borderSubtle),
+                    border = BorderStroke(0.5.dp, tokens.borderSubtle),
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Rounded.Lock, contentDescription = null, tint = tokens.meshGreen, modifier = Modifier.size(18.dp))
-                            Text("Pair via QR / Pairing URI (Recommended)", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                            Icon(Icons.Rounded.Lock, contentDescription = null, tint = tokens.textSecondary, modifier = Modifier.size(18.dp))
+                            Text("Pair via Pairing URI", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
                         }
                         OutlinedTextField(
                             value = pairingUriInput,
@@ -424,11 +569,11 @@ fun WorkerModeScreen(
                                 onClick = {
                                     clipboard.getText()?.text?.let { pairingUriInput = it }
                                 },
-                                modifier = Modifier.height(48.dp),
-                                border = BorderStroke(1.dp, tokens.borderStrong),
-                                shape = RoundedCornerShape(12.dp)
+                                modifier = Modifier.heightIn(min = 46.dp),
+                                border = BorderStroke(0.5.dp, tokens.borderStrong),
+                                shape = RoundedCornerShape(23.dp)
                             ) {
-                                Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = tokens.pipelineCyan, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = tokens.textPrimary, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Paste", color = tokens.textPrimary)
                             }
@@ -437,14 +582,14 @@ fun WorkerModeScreen(
                                 enabled = pairingUriInput.isNotBlank(),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(48.dp),
+                                    .heightIn(min = 46.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = tokens.meshGreen,
-                                    contentColor = Color(0xFF052E16)
+                                    containerColor = tokens.primaryAction,
+                                    contentColor = tokens.onPrimaryAction
                                 ),
-                                shape = RoundedCornerShape(12.dp)
+                                shape = RoundedCornerShape(23.dp)
                             ) {
-                                Text("Authenticate & Join", fontWeight = FontWeight.Bold)
+                                Text("Authenticate & Join", fontWeight = FontWeight.SemiBold, maxLines = 1)
                             }
                         }
                     }
@@ -453,11 +598,11 @@ fun WorkerModeScreen(
                 // Option B: Manual IP + 6-Digit SPAKE2 PIN
                 Card(
                     colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
-                    border = BorderStroke(1.dp, tokens.borderSubtle),
+                    border = BorderStroke(0.5.dp, tokens.borderSubtle),
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Pair Manually with 6-Digit PIN", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
+                        Text("Pair Manually with PIN", style = MaterialTheme.typography.titleSmall, color = tokens.textPrimary)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
                                 value = hostInput,
@@ -508,14 +653,14 @@ fun WorkerModeScreen(
                             enabled = hostInput.isNotBlank() && pinInput.length == 6,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp),
+                                .heightIn(min = 46.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.pipelineCyan,
-                                contentColor = Color(0xFF082F49)
+                                containerColor = tokens.primaryAction,
+                                contentColor = tokens.onPrimaryAction
                             ),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(23.dp)
                         ) {
-                            Text("Join Cluster with SPAKE2 PIN", fontWeight = FontWeight.Bold)
+                            Text("Join with SPAKE2 PIN", fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                 }
@@ -549,26 +694,45 @@ private fun WorkerStatTile(
     Surface(
         modifier = modifier,
         color = tokens.surfaceElevated,
-        shape = RoundedCornerShape(10.dp)
+        shape = RoundedCornerShape(14.dp)
     ) {
-        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(text = label, style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleSmall,
                 fontFamily = FontFamily.Monospace,
-                color = accent
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
 }
 
+private fun formatWorkerBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 KB"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return "${"%.0f".format(kb)} KB"
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return "${"%.1f".format(mb)} MB"
+    val gb = mb / 1024.0
+    return "${"%.2f".format(gb)} GB"
+}
+
 @Composable
 private fun textFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = EdgeMeshThemeTokens.colors.pipelineCyan,
+    focusedBorderColor = EdgeMeshThemeTokens.colors.primaryAction,
     unfocusedBorderColor = EdgeMeshThemeTokens.colors.borderStrong,
     focusedTextColor = EdgeMeshThemeTokens.colors.textPrimary,
     unfocusedTextColor = EdgeMeshThemeTokens.colors.textPrimary,
-    focusedLabelColor = EdgeMeshThemeTokens.colors.pipelineCyan,
+    focusedLabelColor = EdgeMeshThemeTokens.colors.textPrimary,
     unfocusedLabelColor = EdgeMeshThemeTokens.colors.textMuted
 )
