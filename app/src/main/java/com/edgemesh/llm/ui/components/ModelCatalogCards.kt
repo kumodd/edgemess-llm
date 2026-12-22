@@ -129,8 +129,9 @@ fun ModelCatalogOptionCard(
     val isVerifyingNow = dlStatus == DownloadStatus.VERIFYING
     val isPausedOrFailed = dlStatus == DownloadStatus.PAUSED || dlStatus == DownloadStatus.FAILED
 
-    val specLine = remember(model.filePath, model.parameterLabel, model.quantizationLabel, model.layerCount, model.contextLabel) {
-        "${model.parameterLabel} • ${model.quantizationLabel} • ${model.layerCount}L • RAM ~${ShardPlanner.formatGb(model.estimatedTotalWeightsBytes)} • Ctx ${model.contextLabel}"
+    val specLine = remember(model.filePath, model.parameterLabel, model.quantizationLabel, model.layerCount, model.contextLabel, model.expertCount, model.expertUsedCount) {
+        val epSpec = if (model.isMoeModel) " • ${model.expertCount}E Top-${model.expertUsedCount}" else ""
+        "${model.parameterLabel} • ${model.quantizationLabel} • ${model.layerCount}L$epSpec • RAM ~${ShardPlanner.formatGb(model.estimatedTotalWeightsBytes)} • Ctx ${model.contextLabel}"
     }
     val capsLine = remember(model.filePath, model.capabilities) {
         model.capabilities.joinToString("  •  ") { it.label }
@@ -194,8 +195,23 @@ fun ModelCatalogOptionCard(
                         fontWeight = FontWeight.SemiBold,
                         color = tokens.textPrimary,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (model.isMoeModel) {
+                        Text(
+                            text = "PP+EP · ${model.expertCount}E",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.pipelineCyan,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(tokens.pipelineCyan.copy(alpha = 0.14f))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
                 }
                 Text(
                     text = sizeLabel,

@@ -323,6 +323,7 @@ class PrimaryClusterCoordinator(
 
     @Volatile
     private var hasActiveLlamaBackbone: Boolean = false
+    @Volatile private var activeEpDeviceOrder: List<String> = emptyList()
 
     @Volatile
     private var lastHopUiUpdateNs: Long = 0L
@@ -1005,6 +1006,18 @@ class PrimaryClusterCoordinator(
                         link.consecutiveWriteFailures = 0
                         val enriched = msg.telemetry.copy(rttLatencyMs = rtt)
                         updateWorkerTelemetry(hello.nodeId, enriched)
+                        val epIdx = activeEpDeviceOrder.indexOf(hello.nodeId)
+                        if (epIdx >= 0) {
+                            val bwMbps = deviceRegistry.getNodes().firstOrNull { it.nodeId == hello.nodeId }?.effectiveThroughputMbps ?: 50.0
+                            NativeInferenceBridge.updateEpPeerTelemetry(
+                                deviceIndex = epIdx,
+                                rttMs = rtt,
+                                throughputMbps = bwMbps.coerceAtLeast(1.0),
+                                availableRamBytes = enriched.availableRamBytes.coerceAtLeast(0L),
+                                thermalLevel = enriched.thermalStatus.ordinal,
+                                isHealthy = true
+                            )
+                        }
                     }
                     is ControlMessage.ClusterNotice -> {
                         if (msg.code == "MEMORY_PRESSURE") {
@@ -1641,6 +1654,57 @@ class PrimaryClusterCoordinator(
                 )
             }
 
+            // Expert Parallelism (EP): extend existing PP with distributed MoE experts for MoE models only.
+            var epModeVal = 0
+            var epManifestJson = ""
+            if (model.isMoeModel && model.expertCount >= 4) {
+                val capByNode = liveCaps.associateBy { it.nodeId }
+                val orderedEpCaps = buildList {
+                    liveCaps.firstOrNull { it.role == DeviceRole.PRIMARY }?.let { add(it) }
+                    for ((assign, _, _) in activeRpcTriples) {
+                        capByNode[assign.nodeId]?.let { add(it) }
+                    }
+                }
+                if (orderedEpCaps.isNotEmpty()) {
+                    val epMode = if (orderedEpCaps.size > 1) EpExecutionMode.ADAPTIVE else EpExecutionMode.LOCAL_ONLY
+                    val epManifest = EpPlacementPlanner.computeManifest(
+                        model = model,
+                        shardPlan = activeRpcPlan,
+                        devices = orderedEpCaps,
+                        mode = epMode
+                    )
+                    if (!epManifest.fitsInClusterRam) {
+                        for (link in workerLinks.values) {
+                            runCatching { link.rpcProxy?.close() }
+                            link.rpcProxy = null
+                        }
+                        activeEpDeviceOrder = emptyList()
+                        _state.update {
+                            val alert = ClusterAlert(
+                                id = "ep-ram-insufficient",
+                                severity = AlertSeverity.CRITICAL,
+                                title = "Insufficient Cluster RAM for MoE Model",
+                                message = epManifest.constraintReport
+                            )
+                            it.copy(
+                                stage = ClusterStage.PAIRING,
+                                distributionProgress = 0f,
+                                nodes = deviceRegistry.getNodes(),
+                                alerts = it.alerts.filterNot { a -> a.id in distAlertIds || a.id == "ep-ram-insufficient" } + alert,
+                                statusBanner = "Model exceeds safe per-device RAM for EP"
+                            )
+                        }
+                        return false
+                    }
+                    epModeVal = epManifest.mode.nativeValue
+                    epManifestJson = epManifest.toNativeJson()
+                    activeEpDeviceOrder = epManifest.deviceOrder
+                    android.util.Log.i("EdgeMeshCluster", "EP enabled (${epManifest.mode}): ${epManifest.constraintReport}")
+                }
+            } else {
+                activeEpDeviceOrder = emptyList()
+            }
+
             val llamaLoaded = NativeInferenceBridge.loadRealLlamaModelDistributed(
                 modelPath = realBackbonePath,
                 nCtx = effectiveCtx,
@@ -1663,10 +1727,14 @@ class PrimaryClusterCoordinator(
                         updateNodeState(assign.nodeId) { it.copy(transferProgress = clamped) }
                     }
                     !distributionCancelled
-                }
+                },
+                epMode = epModeVal,
+                epManifestJson = epManifestJson
             )
             if (llamaLoaded) {
                 NativeInferenceBridge.resetRealLlamaKvCache()
+            } else {
+                activeEpDeviceOrder = emptyList()
             }
             hasActiveLlamaBackbone = llamaLoaded
             val loadErr = if (!llamaLoaded) NativeInferenceBridge.getLastRealLlamaError() else ""

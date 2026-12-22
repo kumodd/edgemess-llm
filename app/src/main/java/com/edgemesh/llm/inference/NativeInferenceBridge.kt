@@ -128,6 +128,12 @@ object NativeInferenceBridge {
         val vocabSize: Int = 32000,
         val parameterEstimate: Long = 0,
         val embeddingAndHeadBytes: Long = 0,
+        val expertCount: Int = 0,
+        val expertUsedCount: Int = 0,
+        val expertFeedForwardLength: Int = 0,
+        val expertSharedFeedForwardLength: Int = 0,
+        val hasSharedExpert: Boolean = false,
+        val totalExpertBytes: Long = 0,
         val layerRanges: List<LayerRangeSpec> = emptyList()
     )
 
@@ -156,6 +162,12 @@ object NativeInferenceBridge {
                     vocabSize = parsed.vocabSize,
                     parameterEstimate = parsed.parameterEstimate,
                     embeddingAndHeadBytes = parsed.embeddingAndHeadBytes,
+                    expertCount = parsed.expertCount,
+                    expertUsedCount = parsed.expertUsedCount,
+                    expertFeedForwardLength = parsed.expertFeedForwardLength,
+                    expertSharedFeedForwardLength = parsed.expertSharedFeedForwardLength,
+                    hasSharedExpert = parsed.hasSharedExpert,
+                    totalExpertBytes = parsed.totalExpertBytes,
                     isDemoSynthetic = isDemoSynthetic,
                     layerRanges = parsed.layerRanges
                 )
@@ -397,7 +409,9 @@ object NativeInferenceBridge {
         tensorSplit: FloatArray = floatArrayOf(),
         useQ8KvCache: Boolean = true,
         lowRamMode: Boolean = false,
-        progressCallback: LlamaLoadProgressCallback? = null
+        progressCallback: LlamaLoadProgressCallback? = null,
+        epMode: Int = 0,
+        epManifestJson: String = ""
     ): Boolean {
         if (!isNativeLoaded) return false
         return nativeLoadRealLlamaModelDistributed(
@@ -409,8 +423,28 @@ object NativeInferenceBridge {
             tensorSplit = tensorSplit,
             useQ8KvCache = useQ8KvCache,
             lowRamMode = lowRamMode,
-            progressCallback = progressCallback
+            progressCallback = progressCallback,
+            epMode = epMode,
+            epManifestJson = epManifestJson
         )
+    }
+
+    fun updateEpPeerTelemetry(
+        deviceIndex: Int,
+        rttMs: Double,
+        throughputMbps: Double,
+        availableRamBytes: Long,
+        thermalLevel: Int,
+        isHealthy: Boolean
+    ) {
+        if (isNativeLoaded) {
+            nativeUpdateEpPeerTelemetry(deviceIndex, rttMs, throughputMbps, availableRamBytes, thermalLevel, isHealthy)
+        }
+    }
+
+    fun getEpTelemetryJson(): String {
+        if (!isNativeLoaded) return "{\"mode\":0}"
+        return nativeGetEpTelemetryJson()
     }
 
     fun getLastRealLlamaError(): String {
@@ -550,8 +584,19 @@ object NativeInferenceBridge {
         tensorSplit: FloatArray,
         useQ8KvCache: Boolean,
         lowRamMode: Boolean,
-        progressCallback: LlamaLoadProgressCallback?
+        progressCallback: LlamaLoadProgressCallback?,
+        epMode: Int,
+        epManifestJson: String
     ): Boolean
+    private external fun nativeUpdateEpPeerTelemetry(
+        deviceIndex: Int,
+        rttMs: Double,
+        throughputMbps: Double,
+        availableRamBytes: Long,
+        thermalLevel: Int,
+        isHealthy: Boolean
+    )
+    private external fun nativeGetEpTelemetryJson(): String
     private external fun nativeGetLastRealLlamaError(): String
     private external fun nativeShrinkRealLlamaKvCache(keepRecentTokens: Int)
     private external fun nativeSetRealLlamaThermalCooldown(cooldownMs: Long)

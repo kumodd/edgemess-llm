@@ -62,16 +62,31 @@ class ModelDownloadManager(
         for (part in parts) {
             val baseName = part.name.removeSuffix(".part")
             val spec = ClusterModelCatalog.BUILTIN_CATALOG.firstOrNull {
-                it.fileName.equals(baseName, ignoreCase = true)
+                it.fileName.equals(baseName, ignoreCase = true) ||
+                    it.extraDownloadParts.any { ep -> ep.fileName.equals(baseName, ignoreCase = true) }
             }
             val key = spec?.catalogId ?: "custom-${baseName.lowercase()}"
-            val destFile = File(partitioner.modelsDir, baseName)
+            val destFile = File(partitioner.modelsDir, spec?.fileName ?: baseName)
+            val existingAll = if (spec != null) {
+                val allNames = listOf(spec.fileName) + spec.extraDownloadParts.map { it.fileName }
+                allNames.sumOf { fn ->
+                    val f = File(partitioner.modelsDir, fn)
+                    val pf = File(partitioner.modelsDir, "$fn.part")
+                    when {
+                        f.exists() && f.length() > ClusterModelCatalog.REAL_WEIGHTS_MIN_BYTES -> f.length()
+                        pf.exists() -> pf.length()
+                        else -> 0L
+                    }
+                }
+            } else {
+                part.length()
+            }
             restored[key] = ModelDownloadProgress(
                 catalogId = key,
                 filePath = destFile.absolutePath,
                 modelName = spec?.displayName ?: baseName.removeSuffix(".gguf"),
                 status = DownloadStatus.PAUSED,
-                bytesDownloaded = part.length(),
+                bytesDownloaded = existingAll,
                 totalBytes = spec?.downloadSizeBytes ?: 0L,
                 speedBytesPerSec = 0L
             )
@@ -107,6 +122,7 @@ class ModelDownloadManager(
             rawUrl = url,
             destFile = targetFile,
             expectedTotalBytes = model.downloadSizeBytes.takeIf { it > 0L } ?: (spec?.downloadSizeBytes ?: 0L),
+            extraParts = spec?.extraDownloadParts.orEmpty(),
             bearerToken = bearerToken,
             autoSwitchOnComplete = autoSwitchOnComplete,
             onCompleted = onCompleted,
@@ -155,6 +171,7 @@ class ModelDownloadManager(
         rawUrl: String,
         destFile: File,
         expectedTotalBytes: Long,
+        extraParts: List<ClusterModelCatalog.DownloadPartSpec> = emptyList(),
         bearerToken: String?,
         autoSwitchOnComplete: Boolean,
         onCompleted: suspend (GgufModelMetadata, Boolean) -> Unit,
@@ -171,9 +188,31 @@ class ModelDownloadManager(
         pauseRequested.remove(key)
         cancelRequested.remove(key)
 
+        val primarySize = (expectedTotalBytes - extraParts.sumOf { it.sizeBytes }).coerceAtLeast(0L)
+        val allParts = listOf(
+            ClusterModelCatalog.DownloadPartSpec(
+                fileName = destFile.name,
+                downloadUrl = normalizedUrl,
+                sizeBytes = primarySize
+            )
+        ) + extraParts
+        val combinedExpectedBytes = if (extraParts.isNotEmpty()) {
+            allParts.sumOf { it.sizeBytes }.coerceAtLeast(expectedTotalBytes)
+        } else {
+            expectedTotalBytes
+        }
+
         val job = scope.launch(Dispatchers.IO) {
             val partFile = File(destFile.parentFile, "${destFile.name}.part")
-            val existingBytes = if (partFile.exists()) partFile.length() else 0L
+            val existingAllBytes = allParts.sumOf { p ->
+                val df = File(destFile.parentFile, p.fileName)
+                val pf = File(destFile.parentFile, "${p.fileName}.part")
+                when {
+                    df.exists() && df.length() > ClusterModelCatalog.REAL_WEIGHTS_MIN_BYTES -> df.length()
+                    pf.exists() -> pf.length()
+                    else -> 0L
+                }
+            }
             updateDownloadState(
                 key,
                 ModelDownloadProgress(
@@ -181,8 +220,8 @@ class ModelDownloadManager(
                     filePath = destFile.absolutePath,
                     modelName = modelName,
                     status = DownloadStatus.DOWNLOADING,
-                    bytesDownloaded = existingBytes,
-                    totalBytes = expectedTotalBytes,
+                    bytesDownloaded = existingAllBytes,
+                    totalBytes = combinedExpectedBytes,
                     autoSwitchOnComplete = autoSwitchOnComplete
                 )
             )
@@ -190,49 +229,62 @@ class ModelDownloadManager(
             try {
                 // Storage pre-flight check (keep at least 150 MB headroom on device)
                 val freeBytes = partitioner.getFreeModelStorageBytes()
-                val remainingEstimate = (expectedTotalBytes - existingBytes).coerceAtLeast(0L)
-                if (expectedTotalBytes > 0L && freeBytes in 1L until (remainingEstimate + 150_000_000L)) {
+                val remainingEstimate = (combinedExpectedBytes - existingAllBytes).coerceAtLeast(0L)
+                if (combinedExpectedBytes > 0L && freeBytes in 1L until (remainingEstimate + 150_000_000L)) {
                     throw IllegalStateException(
                         "Insufficient storage: needs ${ShardPlanner.formatGb(remainingEstimate)} free (+150 MB buffer), ${ShardPlanner.formatGb(freeBytes)} available."
                     )
                 }
 
-                val totalBytes = downloadToPartWithResume(
-                    key = key,
-                    modelName = modelName,
-                    urlString = normalizedUrl,
-                    partFile = partFile,
-                    destFile = destFile,
-                    knownTotalBytes = expectedTotalBytes,
-                    bearerToken = bearerToken?.trim()?.takeIf { it.isNotBlank() },
-                    autoSwitchOnComplete = autoSwitchOnComplete
-                )
+                var completedPartsBytes = 0L
+                for ((idx, specPart) in allParts.withIndex()) {
+                    val pUrl = validateAndNormalizeGgufUrl(specPart.downloadUrl).getOrThrow()
+                    val pDest = File(destFile.parentFile, specPart.fileName)
+                    val pPart = File(destFile.parentFile, "${specPart.fileName}.part")
 
-                // Verify GGUF magic header & parse real metadata before promoting .part -> .gguf
-                updateDownloadState(
-                    key,
-                    ModelDownloadProgress(
-                        catalogId = key,
-                        filePath = destFile.absolutePath,
-                        modelName = modelName,
-                        status = DownloadStatus.VERIFYING,
-                        bytesDownloaded = partFile.length(),
-                        totalBytes = totalBytes.coerceAtLeast(partFile.length()),
+                    if (pDest.exists() && pDest.length() > ClusterModelCatalog.REAL_WEIGHTS_MIN_BYTES && hasValidGgufMagicHeader(pDest)) {
+                        completedPartsBytes += pDest.length()
+                        continue
+                    }
+
+                    val pTotal = downloadToPartWithResume(
+                        key = key,
+                        modelName = if (allParts.size > 1) "$modelName (${idx + 1}/${allParts.size})" else modelName,
+                        urlString = pUrl,
+                        partFile = pPart,
+                        destFile = destFile,
+                        knownTotalBytes = specPart.sizeBytes,
+                        progressOffsetBytes = completedPartsBytes,
+                        combinedTotalBytes = combinedExpectedBytes,
+                        bearerToken = bearerToken?.trim()?.takeIf { it.isNotBlank() },
                         autoSwitchOnComplete = autoSwitchOnComplete
                     )
-                )
 
-                if (!hasValidGgufMagicHeader(partFile)) {
-                    partFile.delete()
-                    throw IllegalStateException("Downloaded file is not a valid GGUF binary (missing 'GGUF' magic header)")
-                }
+                    updateDownloadState(
+                        key,
+                        ModelDownloadProgress(
+                            catalogId = key,
+                            filePath = destFile.absolutePath,
+                            modelName = modelName,
+                            status = DownloadStatus.VERIFYING,
+                            bytesDownloaded = completedPartsBytes + pPart.length(),
+                            totalBytes = combinedExpectedBytes.coerceAtLeast(completedPartsBytes + pTotal),
+                            autoSwitchOnComplete = autoSwitchOnComplete
+                        )
+                    )
 
-                if (destFile.exists()) {
-                    destFile.delete()
-                }
-                if (!partFile.renameTo(destFile)) {
-                    partFile.copyTo(destFile, overwrite = true)
-                    partFile.delete()
+                    if (!hasValidGgufMagicHeader(pPart)) {
+                        pPart.delete()
+                        throw IllegalStateException("Downloaded file is not a valid GGUF binary (missing 'GGUF' magic header)")
+                    }
+                    if (pDest.exists()) {
+                        pDest.delete()
+                    }
+                    if (!pPart.renameTo(pDest)) {
+                        pPart.copyTo(pDest, overwrite = true)
+                        pPart.delete()
+                    }
+                    completedPartsBytes += pDest.length()
                 }
                 partitioner.invalidateHeaderCache(destFile.absolutePath)
 
@@ -249,8 +301,8 @@ class ModelDownloadManager(
                         filePath = destFile.absolutePath,
                         modelName = parsedMeta.modelName,
                         status = DownloadStatus.DOWNLOADED,
-                        bytesDownloaded = destFile.length(),
-                        totalBytes = destFile.length(),
+                        bytesDownloaded = completedPartsBytes,
+                        totalBytes = completedPartsBytes,
                         autoSwitchOnComplete = autoSwitchOnComplete
                     )
                 )
@@ -258,16 +310,27 @@ class ModelDownloadManager(
             } catch (ce: CancellationException) {
                 when {
                     cancelRequested.remove(key) -> {
-                        partFile.delete()
+                        for (p in allParts) {
+                            File(destFile.parentFile, "${p.fileName}.part").delete()
+                        }
                         _downloads.update { it - key }
                     }
                     pauseRequested.remove(key) -> {
                         val cur = _downloads.value[key]
+                        val pausedBytes = allParts.sumOf { p ->
+                            val df = File(destFile.parentFile, p.fileName)
+                            val pf = File(destFile.parentFile, "${p.fileName}.part")
+                            when {
+                                df.exists() && df.length() > ClusterModelCatalog.REAL_WEIGHTS_MIN_BYTES -> df.length()
+                                pf.exists() -> pf.length()
+                                else -> 0L
+                            }
+                        }
                         updateDownloadState(
                             key,
                             (cur ?: ModelDownloadProgress(key, destFile.absolutePath, modelName)).copy(
                                 status = DownloadStatus.PAUSED,
-                                bytesDownloaded = if (partFile.exists()) partFile.length() else 0L,
+                                bytesDownloaded = pausedBytes,
                                 speedBytesPerSec = 0L
                             )
                         )
@@ -278,6 +341,15 @@ class ModelDownloadManager(
             } catch (e: Exception) {
                 Log.w("EdgeMeshDownload", "Download failed for $modelName: ${e.message}")
                 val message = classifyDownloadError(e)
+                val failedBytes = allParts.sumOf { p ->
+                    val df = File(destFile.parentFile, p.fileName)
+                    val pf = File(destFile.parentFile, "${p.fileName}.part")
+                    when {
+                        df.exists() && df.length() > ClusterModelCatalog.REAL_WEIGHTS_MIN_BYTES -> df.length()
+                        pf.exists() -> pf.length()
+                        else -> 0L
+                    }
+                }
                 updateDownloadState(
                     key,
                     ModelDownloadProgress(
@@ -285,8 +357,8 @@ class ModelDownloadManager(
                         filePath = destFile.absolutePath,
                         modelName = modelName,
                         status = DownloadStatus.FAILED,
-                        bytesDownloaded = if (partFile.exists()) partFile.length() else 0L,
-                        totalBytes = expectedTotalBytes,
+                        bytesDownloaded = failedBytes,
+                        totalBytes = combinedExpectedBytes,
                         errorMessage = message
                     )
                 )
@@ -305,6 +377,8 @@ class ModelDownloadManager(
         partFile: File,
         destFile: File,
         knownTotalBytes: Long,
+        progressOffsetBytes: Long = 0L,
+        combinedTotalBytes: Long = knownTotalBytes,
         bearerToken: String?,
         autoSwitchOnComplete: Boolean
     ): Long = withContext(Dispatchers.IO) {
@@ -331,12 +405,12 @@ class ModelDownloadManager(
                 bearerToken = bearerToken
             )
             return@withContext streamBodyToFile(
-                key, modelName, freshConn, freshCode, 0L, partFile, destFile, knownTotalBytes, autoSwitchOnComplete
+                key, modelName, freshConn, freshCode, 0L, partFile, destFile, knownTotalBytes, progressOffsetBytes, combinedTotalBytes, autoSwitchOnComplete
             )
         }
 
         streamBodyToFile(
-            key, modelName, conn, responseCode, resumeFrom, partFile, destFile, knownTotalBytes, autoSwitchOnComplete
+            key, modelName, conn, responseCode, resumeFrom, partFile, destFile, knownTotalBytes, progressOffsetBytes, combinedTotalBytes, autoSwitchOnComplete
         )
     }
 
@@ -349,6 +423,8 @@ class ModelDownloadManager(
         partFile: File,
         destFile: File,
         knownTotalBytes: Long,
+        progressOffsetBytes: Long,
+        combinedTotalBytes: Long,
         autoSwitchOnComplete: Boolean
     ): Long = withContext(Dispatchers.IO) {
         try {
@@ -420,8 +496,8 @@ class ModelDownloadManager(
                                     filePath = destFile.absolutePath,
                                     modelName = modelName,
                                     status = DownloadStatus.DOWNLOADING,
-                                    bytesDownloaded = downloaded,
-                                    totalBytes = totalBytes.coerceAtLeast(downloaded),
+                                    bytesDownloaded = progressOffsetBytes + downloaded,
+                                    totalBytes = combinedTotalBytes.coerceAtLeast(progressOffsetBytes + totalBytes).coerceAtLeast(progressOffsetBytes + downloaded),
                                     speedBytesPerSec = speedBps,
                                     autoSwitchOnComplete = autoSwitchOnComplete
                                 )
@@ -491,11 +567,16 @@ class ModelDownloadManager(
     fun cancelDownload(catalogId: String, filePath: String) {
         val job = activeJobs[catalogId]
         val partFile = File("$filePath.part")
+        val spec = ClusterModelCatalog.BUILTIN_CATALOG.firstOrNull { it.catalogId == catalogId }
         if (job != null && job.isActive) {
             cancelRequested.add(catalogId)
             job.cancel()
         } else {
             partFile.delete()
+            spec?.extraDownloadParts?.forEach { ep ->
+                File(partitioner.modelsDir, "${ep.fileName}.part").delete()
+                File(partitioner.modelsDir, ep.fileName).delete()
+            }
             _downloads.update { it - catalogId }
         }
     }
@@ -509,12 +590,19 @@ class ModelDownloadManager(
         val f = File(model.filePath)
         val part = File("${model.filePath}.part")
         part.delete()
+        val spec = ClusterModelCatalog.BUILTIN_CATALOG.firstOrNull { it.catalogId == key }
+        var deletedExtra = false
+        spec?.extraDownloadParts?.forEach { ep ->
+            File(partitioner.modelsDir, "${ep.fileName}.part").delete()
+            val ef = File(partitioner.modelsDir, ep.fileName)
+            if (ef.exists() && ef.delete()) deletedExtra = true
+        }
         val deleted = if (f.exists() && f.length() > ClusterModelCatalog.REAL_WEIGHTS_MIN_BYTES) {
             f.delete()
         } else false
         partitioner.invalidateHeaderCache(f.absolutePath)
         _downloads.update { it - key }
-        return deleted
+        return deleted || deletedExtra
     }
 
     private fun updateDownloadState(key: String, progress: ModelDownloadProgress) {

@@ -175,6 +175,12 @@ GgufModelInfo parseGgufFile(const std::string& path) {
         info.headDim = std::max(32, info.embeddingLength / info.headCount);
     }
 
+    // Parse MoE architecture metadata for Expert Parallelism (EP) placement planning
+    info.expertCount = readMetaInt32(ctx, arch + ".expert_count", 0);
+    info.expertUsedCount = readMetaInt32(ctx, arch + ".expert_used_count", 0);
+    info.expertFeedForwardLength = readMetaInt32(ctx, arch + ".expert_feed_forward_length", 0);
+    info.expertSharedFeedForwardLength = readMetaInt32(ctx, arch + ".expert_shared_feed_forward_length", 0);
+
     info.quantizationLabel = readMetaString(ctx, "edgemesh.quant_label");
     int32_t fileType = readMetaInt32(ctx, "general.file_type", -1);
     if (info.quantizationLabel.empty() && fileType >= 0) {
@@ -233,6 +239,17 @@ GgufModelInfo parseGgufFile(const std::string& path) {
             }
             uint64_t absStart = info.tensorDataOffset + entry.relativeOffset;
             uint64_t absEnd = std::min(info.fileSizeBytes, absStart + entry.byteSize);
+            const bool isExpertTensor =
+                entry.name.find(".ffn_gate_up_exps.") != std::string::npos ||
+                entry.name.find(".ffn_gate_exps.") != std::string::npos ||
+                entry.name.find(".ffn_up_exps.") != std::string::npos ||
+                entry.name.find(".ffn_down_exps.") != std::string::npos;
+            if (entry.name.find("shexp") != std::string::npos) {
+                info.hasSharedExpert = true;
+            }
+            if (isExpertTensor) {
+                info.totalExpertBytes += entry.byteSize;
+            }
             auto it = byLayer.find(entry.layerIndex);
             if (it == byLayer.end()) {
                 GgufLayerRange lr;
@@ -241,12 +258,19 @@ GgufModelInfo parseGgufFile(const std::string& path) {
                 lr.endOffset = absEnd;
                 lr.byteSize = entry.byteSize; // Sum exact tensor byte sizes, never max-min span!
                 lr.tensorCount = 1;
+                lr.expertByteSize = isExpertTensor ? entry.byteSize : 0;
+                lr.nonExpertByteSize = isExpertTensor ? 0 : entry.byteSize;
                 byLayer[entry.layerIndex] = lr;
             } else {
                 it->second.startOffset = std::min(it->second.startOffset, absStart);
                 it->second.endOffset = std::max(it->second.endOffset, absEnd);
                 it->second.byteSize += entry.byteSize;
                 it->second.tensorCount += 1;
+                if (isExpertTensor) {
+                    it->second.expertByteSize += entry.byteSize;
+                } else {
+                    it->second.nonExpertByteSize += entry.byteSize;
+                }
             }
         } else {
             if (entry.name.rfind("per_layer_token_embd", 0) == 0) {
@@ -403,6 +427,12 @@ std::string ggufModelInfoToJson(const GgufModelInfo& info) {
     oss << "\"vocabSize\":" << info.vocabSize << ",";
     oss << "\"parameterEstimate\":" << info.parameterEstimate << ",";
     oss << "\"embeddingAndHeadBytes\":" << info.embeddingAndHeadBytes << ",";
+    oss << "\"expertCount\":" << info.expertCount << ",";
+    oss << "\"expertUsedCount\":" << info.expertUsedCount << ",";
+    oss << "\"expertFeedForwardLength\":" << info.expertFeedForwardLength << ",";
+    oss << "\"expertSharedFeedForwardLength\":" << info.expertSharedFeedForwardLength << ",";
+    oss << "\"hasSharedExpert\":" << (info.hasSharedExpert ? "true" : "false") << ",";
+    oss << "\"totalExpertBytes\":" << info.totalExpertBytes << ",";
     oss << "\"layerRanges\":[";
     for (size_t i = 0; i < info.layerRanges.size(); ++i) {
         const auto& lr = info.layerRanges[i];
@@ -411,7 +441,9 @@ std::string ggufModelInfoToJson(const GgufModelInfo& info) {
             << ",\"startOffset\":" << lr.startOffset
             << ",\"endOffset\":" << lr.endOffset
             << ",\"byteSize\":" << lr.byteSize
-            << ",\"tensorCount\":" << lr.tensorCount << "}";
+            << ",\"tensorCount\":" << lr.tensorCount
+            << ",\"expertByteSize\":" << lr.expertByteSize
+            << ",\"nonExpertByteSize\":" << lr.nonExpertByteSize << "}";
     }
     oss << "]}";
     return oss.str();

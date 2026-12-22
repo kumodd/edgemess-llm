@@ -87,7 +87,7 @@ class FeatureEnhancementsTest {
 
     @Test
     fun modelCatalogAndAttachmentCapabilities_gateFormatsDynamically() {
-        assertEquals(16, ClusterModelCatalog.BUILTIN_CATALOG.size)
+        assertEquals(27, ClusterModelCatalog.BUILTIN_CATALOG.size)
 
         // Verify all 5 Google Gemma 4 models exist with Multimodal Vision + Thinking Mode
         val gemma4Specs = ClusterModelCatalog.BUILTIN_CATALOG.filter { it.categoryGroup == "Gemma 4" }
@@ -249,7 +249,7 @@ class FeatureEnhancementsTest {
     @Test
     fun catalogDownloadMetadata_coversAllSixteenModelsWithHttpsAndValidSizes() {
         val catalog = ClusterModelCatalog.BUILTIN_CATALOG
-        assertEquals(16, catalog.size)
+        assertEquals(27, catalog.size)
         for (spec in catalog) {
             assertTrue("${spec.displayName} downloadUrl missing https://", spec.downloadUrl.startsWith("https://"))
             assertTrue(

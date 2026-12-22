@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -51,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,6 +64,8 @@ import androidx.compose.ui.unit.dp
 import com.edgemesh.llm.cluster.ClusterFeasibilityStatus
 import com.edgemesh.llm.cluster.ClusterModelCatalog
 import com.edgemesh.llm.cluster.ClusterResourceAnalyzer
+import com.edgemesh.llm.cluster.EpExecutionMode
+import com.edgemesh.llm.cluster.EpPlacementPlanner
 import com.edgemesh.llm.cluster.PrimaryClusterCoordinator
 import com.edgemesh.llm.model.ClusterAlert
 import com.edgemesh.llm.model.ClusterStage
@@ -77,11 +81,13 @@ import com.edgemesh.llm.ui.components.DeviceDetailsDialog
 import com.edgemesh.llm.ui.components.DiscoveredPeerItemCard
 import com.edgemesh.llm.ui.components.DownloadCustomModelDialog
 import com.edgemesh.llm.ui.components.DynamicClusterNodeCard
+import com.edgemesh.llm.ui.components.ExpertParallelismPreviewCard
 import com.edgemesh.llm.ui.components.LayerDistributionPreviewCard
 import com.edgemesh.llm.ui.components.ModelCatalogOptionCard
 import com.edgemesh.llm.ui.components.PairingQrCard
 import com.edgemesh.llm.ui.components.buildStableTopologySignature
 import com.edgemesh.llm.ui.theme.EdgeMeshThemeTokens
+import kotlinx.coroutines.launch
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -121,6 +127,8 @@ fun ClusterSetupScreen(
     var selectedFilter by rememberSaveable { mutableStateOf("All") }
     var showCustomUrlDialog by rememberSaveable { mutableStateOf(false) }
     var inspectedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
 
     val isDistributing = state.stage == ClusterStage.DISTRIBUTING_MODEL ||
         state.stage == ClusterStage.VERIFYING_SHARDS ||
@@ -165,6 +173,20 @@ fun ClusterSetupScreen(
 
     val filteredModels = remember(state.availableModels, selectedFilter) {
         state.availableModels.filter { ClusterModelCatalog.matchesFilter(it, selectedFilter) }
+    }
+
+    val epManifest = remember(liveResourceKey, state.selectedModel, resourceOverview.plan) {
+        val sel = state.selectedModel
+        if (sel != null && sel.isMoeModel && rawActiveCaps.isNotEmpty()) {
+            EpPlacementPlanner.computeManifest(
+                model = sel,
+                shardPlan = resourceOverview.plan,
+                devices = rawActiveCaps,
+                mode = if (rawActiveCaps.size > 1) EpExecutionMode.ADAPTIVE else EpExecutionMode.LOCAL_ONLY
+            )
+        } else {
+            null
+        }
     }
 
     val activeCount = resourceOverview.activeDeviceCount.coerceAtLeast(1)
@@ -330,6 +352,7 @@ fun ClusterSetupScreen(
         }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
@@ -412,6 +435,28 @@ fun ClusterSetupScreen(
             // 3. Layer Distribution Preview (Split Bar + Per-Phone Layer Slices & Estimated RAM vs Safe Cap)
             item(key = "layer_dist_preview", contentType = "layer_preview_card") {
                 LayerDistributionPreviewCard(overview = resourceOverview)
+            }
+
+            // 3b. Expert Parallelism (PP + EP) Status & Per-Device Sharding Preview
+            item(key = "ep_preview", contentType = "ep_preview_card") {
+                ExpertParallelismPreviewCard(
+                    selectedModel = state.selectedModel,
+                    epManifest = epManifest,
+                    onBrowseMoeModels = {
+                        selectedFilter = "MoE (PP+EP)"
+                        var headerIdx = 0
+                        if (!isBatteryOptimizationExempt) headerIdx++
+                        if (state.alerts.isNotEmpty()) headerIdx++
+                        headerIdx += 4 // hero, memory pool, layer preview, ep preview
+                        headerIdx += 3 // net_status, dynamic_summary, scaling_controls
+                        if (state.pairingPayload != null) headerIdx++
+                        if (state.discoveredPeers.isNotEmpty()) headerIdx += 1 + state.discoveredPeers.size
+                        headerIdx += 1 + state.nodes.size
+                        coroutineScope.launch {
+                            listState.animateScrollToItem(headerIdx)
+                        }
+                    }
+                )
             }
 
             // 4. Private Wireless Network Status Card

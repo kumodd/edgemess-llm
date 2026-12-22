@@ -104,13 +104,17 @@ class ModelPartitioner(private val context: Context) {
      */
     suspend fun listLocalModels(): List<GgufModelMetadata> = withContext(Dispatchers.IO) {
         val catalogFileNames = ClusterModelCatalog.BUILTIN_CATALOG
-            .flatMap { listOf(it.fileName.lowercase()) + it.altFileNames.map(String::lowercase) }
+            .flatMap {
+                listOf(it.fileName.lowercase()) +
+                    it.altFileNames.map(String::lowercase) +
+                    it.extraDownloadParts.map { p -> p.fileName.lowercase() }
+            }
             .toSet()
 
-        // 1. Built-in catalog (with real GGUF header metadata if a real weight file is downloaded on disk)
+        // 1. Built-in catalog (with real GGUF header metadata if all split parts are downloaded on disk)
         val catalogModels = ClusterModelCatalog.BUILTIN_CATALOG.map { spec ->
             val f = ClusterModelCatalog.resolveExistingModelFile(spec, modelsDir)
-            if (f.exists() && f.length() > ClusterModelCatalog.REAL_WEIGHTS_MIN_BYTES) {
+            if (ClusterModelCatalog.hasAllModelParts(spec, modelsDir)) {
                 parseCached(f, isDemoSynthetic = false).getOrNull()
                     ?: ClusterModelCatalog.toVirtualMetadata(spec, modelsDir)
             } else {

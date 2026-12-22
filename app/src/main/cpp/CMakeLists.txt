@@ -38,6 +38,8 @@ add_library(
     edgemesh_native
     SHARED
     fp16_codec.h
+    ep_runtime.h
+    ep_runtime.cpp
     gguf_parser.h
     gguf_parser.cpp
     pipeline_engine.h

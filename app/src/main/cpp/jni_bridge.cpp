@@ -249,7 +249,9 @@ Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeLoadRealLlamaModelDi
     jfloatArray tensorSplit,
     jboolean useQ8KvCache,
     jboolean lowRamMode,
-    jobject progressCallback
+    jobject progressCallback,
+    jint epMode,
+    jstring epManifestJson
 ) {
     edgemesh::LlamaLoadConfig cfg;
     cfg.modelPath = jstringToStdString(env, modelPath);
@@ -258,6 +260,10 @@ Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeLoadRealLlamaModelDi
     cfg.remoteLayerCount = remoteLayerCount;
     cfg.useQ8KvCache = (useQ8KvCache == JNI_TRUE);
     cfg.lowRamMode = (lowRamMode == JNI_TRUE);
+    cfg.epMode = static_cast<int32_t>(epMode);
+    if (epManifestJson != nullptr) {
+        cfg.epManifestJson = jstringToStdString(env, epManifestJson);
+    }
 
     if (rpcEndpoints != nullptr) {
         jsize epCount = env->GetArrayLength(rpcEndpoints);
@@ -381,6 +387,36 @@ Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeGetProcessRssBytes(
     jobject /* thiz */
 ) {
     return static_cast<jlong>(edgemesh::LlamaRuntimeManager::getProcessRssBytes());
+}
+
+JNIEXPORT void JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeUpdateEpPeerTelemetry(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jint deviceIndex,
+    jdouble rttMs,
+    jdouble throughputMbps,
+    jlong availableRamBytes,
+    jint thermalLevel,
+    jboolean isHealthy
+) {
+    edgemesh::LlamaRuntimeManager::instance().updateEpPeerTelemetry(
+        static_cast<size_t>(std::max<jint>(0, deviceIndex)),
+        static_cast<double>(rttMs),
+        static_cast<double>(throughputMbps),
+        static_cast<uint64_t>(std::max<jlong>(0, availableRamBytes)),
+        static_cast<int>(thermalLevel),
+        isHealthy == JNI_TRUE
+    );
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeGetEpTelemetryJson(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    std::string json = edgemesh::LlamaRuntimeManager::instance().getEpTelemetryJson();
+    return env->NewStringUTF(json.c_str());
 }
 
 JNIEXPORT void JNICALL

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -13,6 +14,7 @@ struct llama_context;
 struct ggml_threadpool;
 
 namespace edgemesh {
+class EpRuntime;
 
 struct LlamaGenerationStats {
     bool success = false;
@@ -33,6 +35,9 @@ struct LlamaLoadConfig {
     std::vector<float> tensorSplit;
     bool useQ8KvCache = true;
     bool lowRamMode = false;
+    // Optional Expert Parallelism (EP) configuration (0 = DISABLED / pure PP)
+    int32_t epMode = 0;
+    std::string epManifestJson;
     std::function<bool(float)> onLoadProgress;
 };
 
@@ -52,6 +57,17 @@ public:
     void requestAbort();
     void setThermalCooldownMs(int64_t cooldownMs);
     bool hasAnyRpcFailed() const;
+
+    // Expert Parallelism (EP) runtime telemetry & live scheduling hooks
+    void updateEpPeerTelemetry(
+        size_t deviceIndex,
+        double rttMs,
+        double throughputMbps,
+        uint64_t availableRamBytes,
+        int thermalLevel,
+        bool isHealthy
+    );
+    std::string getEpTelemetryJson() const;
 
     // Worker-side ggml-rpc server lifecycle (bound to 127.0.0.1 and wrapped in mTLS 1.3 tunnel)
     int64_t startRpcWorkerServer(
@@ -87,6 +103,7 @@ private:
     bool backendInitialized_ = false;
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
+    std::unique_ptr<EpRuntime> epRuntime_;
     ggml_threadpool* tpDecode_ = nullptr;
     ggml_threadpool* tpPrefill_ = nullptr;
     std::string loadedPath_;

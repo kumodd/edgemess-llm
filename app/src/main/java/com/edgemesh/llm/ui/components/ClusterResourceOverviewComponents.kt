@@ -34,6 +34,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,6 +50,8 @@ import com.edgemesh.llm.cluster.ClusterFeasibilityStatus
 import com.edgemesh.llm.cluster.ClusterResourceOverview
 import com.edgemesh.llm.cluster.DeviceFitStatus
 import com.edgemesh.llm.cluster.DeviceResourcePreview
+import com.edgemesh.llm.cluster.EpExecutionMode
+import com.edgemesh.llm.cluster.EpPlacementManifest
 import com.edgemesh.llm.cluster.ShardPlanner
 import com.edgemesh.llm.model.DeviceRole
 import com.edgemesh.llm.model.GgufModelMetadata
@@ -113,10 +116,13 @@ fun ClusterFeasibilityHeroCard(
                     )
                     if (selectedModel != null) {
                         val fileStatus = if (selectedModel.isDownloaded) "Ready Offline" else "Cloud Download"
+                        val epTag = if (selectedModel.isMoeModel) {
+                            " · PP+EP (${selectedModel.expertCount}E Top-${selectedModel.expertUsedCount})"
+                        } else ""
                         Text(
-                            text = "${selectedModel.parameterLabel} · ${selectedModel.quantizationLabel} · ${selectedModel.layerCount}L · $fileStatus",
+                            text = "${selectedModel.parameterLabel} · ${selectedModel.quantizationLabel} · ${selectedModel.layerCount}L$epTag · $fileStatus",
                             style = MaterialTheme.typography.labelSmall,
-                            color = tokens.textMuted,
+                            color = if (selectedModel.isMoeModel) tokens.pipelineCyan else tokens.textMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -796,3 +802,202 @@ private data class Quadruple<A, B, C, D>(
     val third: C,
     val fourth: D
 )
+
+/**
+ * Displays Hybrid Pipeline Parallelism + Expert Parallelism (PP + EP) status and per-device
+ * MoE expert sharding preview directly on Cluster Setup.
+ */
+@Composable
+fun ExpertParallelismPreviewCard(
+    selectedModel: GgufModelMetadata?,
+    epManifest: EpPlacementManifest?,
+    onBrowseMoeModels: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tokens = EdgeMeshThemeTokens.colors
+    val isMoe = selectedModel?.isMoeModel == true && epManifest != null
+
+    val (badgeText, badgeColor, badgeBg) = when {
+        !isMoe -> Triple("Dense · PP Only", tokens.textSecondary, tokens.surfaceElevated)
+        !epManifest!!.fitsInClusterRam -> Triple("OVER CAP", tokens.faultRed, tokens.faultRedDim)
+        epManifest.mode == EpExecutionMode.ADAPTIVE -> Triple("ADAPTIVE EP", tokens.pipelineCyan, tokens.pipelineCyan.copy(alpha = 0.16f))
+        epManifest.mode == EpExecutionMode.LOCAL_ONLY -> Triple("LOCAL EP", tokens.meshGreen, tokens.meshGreenDim)
+        else -> Triple("PP + EP READY", tokens.meshGreen, tokens.meshGreenDim)
+    }
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = tokens.surfaceCard),
+        border = BorderStroke(
+            0.5.dp,
+            if (isMoe && epManifest!!.fitsInClusterRam) tokens.pipelineCyan.copy(alpha = 0.45f)
+            else if (isMoe) tokens.faultRed.copy(alpha = 0.55f)
+            else tokens.borderSubtle
+        ),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Memory,
+                        contentDescription = null,
+                        tint = if (isMoe) tokens.pipelineCyan else tokens.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Expert Parallelism (PP + EP)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(color = badgeBg, shape = CircleShape) {
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = badgeColor,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (isMoe && epManifest != null && selectedModel != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MemoryPoolChip(
+                        label = "EXPERTS",
+                        value = "${epManifest.nExperts}",
+                        valueColor = tokens.pipelineCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MemoryPoolChip(
+                        label = "ACTIVE",
+                        value = "Top-${epManifest.nExpertUsed}",
+                        valueColor = tokens.meshGreen,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MemoryPoolChip(
+                        label = "SHARED",
+                        value = if (selectedModel.hasSharedExpert) "Yes" else "No",
+                        valueColor = tokens.textPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MemoryPoolChip(
+                        label = "FULL DUP",
+                        value = "0%",
+                        valueColor = tokens.meshGreen,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                epManifest.deviceBudgets.forEach { b ->
+                    val avgPrimaryPerLayer = (b.assignedPrimaryExpertsTotal / epManifest.nLayers.coerceAtLeast(1))
+                    val util = if (b.safeRamBudgetBytes > 0L) {
+                        (b.totalPlannedBytes.toFloat() / b.safeRamBudgetBytes.toFloat()).coerceIn(0f, 1f)
+                    } else 1f
+                    val devColor = when {
+                        b.totalPlannedBytes > b.safeRamBudgetBytes -> tokens.faultRed
+                        util >= 0.90f -> tokens.thermalAmber
+                        else -> tokens.meshGreen
+                    }
+                    Surface(
+                        color = tokens.surfaceElevated,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = b.deviceName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = tokens.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "$avgPrimaryPerLayer/${epManifest.nExperts} exp/L" +
+                                        if (b.assignedReplicaExpertsTotal > 0) " · +${b.assignedReplicaExpertsTotal} rep" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = tokens.pipelineCyan,
+                                    softWrap = false
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { util },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = devColor,
+                                trackColor = tokens.surfaceCard
+                            )
+                            Text(
+                                text = "Experts ${ShardPlanner.formatGb(b.assignedExpertBytes)} • Total ${ShardPlanner.formatGb(b.totalPlannedBytes)} / ${ShardPlanner.formatGb(b.safeRamBudgetBytes)} safe",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = devColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    color = badgeBg.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = epManifest.constraintReport,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textPrimary,
+                        modifier = Modifier.fillMaxWidth().padding(10.dp)
+                    )
+                }
+            } else {
+                Text(
+                    text = "Current model is dense (Pipeline Parallelism only). Select a MoE model to enable distributed Expert Parallelism.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.textSecondary
+                )
+                OutlinedButton(
+                    onClick = onBrowseMoeModels,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                    border = BorderStroke(0.5.dp, tokens.pipelineCyan.copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = "Browse MoE (PP+EP) Models",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.pipelineCyan,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}

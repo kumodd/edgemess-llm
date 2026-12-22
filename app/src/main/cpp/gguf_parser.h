@@ -21,6 +21,8 @@ struct GgufLayerRange {
     uint64_t endOffset = 0;    // Exclusive byte offset in the GGUF file
     uint64_t byteSize = 0;
     int32_t tensorCount = 0;
+    uint64_t expertByteSize = 0;
+    uint64_t nonExpertByteSize = 0;
 };
 
 struct GgufModelInfo {
@@ -43,6 +45,13 @@ struct GgufModelInfo {
     int32_t vocabSize = 32000;
     uint64_t parameterEstimate = 0;
     uint64_t embeddingAndHeadBytes = 0;
+    // MoE metadata for Expert Parallelism (EP) placement planning
+    int32_t expertCount = 0;
+    int32_t expertUsedCount = 0;
+    int32_t expertFeedForwardLength = 0;
+    int32_t expertSharedFeedForwardLength = 0;
+    bool hasSharedExpert = false;
+    uint64_t totalExpertBytes = 0;
     std::vector<GgufTensorEntry> tensors;
     std::vector<GgufLayerRange> layerRanges;
 };

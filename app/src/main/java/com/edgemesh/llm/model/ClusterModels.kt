@@ -201,7 +201,9 @@ data class LayerRangeSpec(
     val startOffset: Long,
     val endOffset: Long,
     val byteSize: Long,
-    val tensorCount: Int = 2
+    val tensorCount: Int = 2,
+    val expertByteSize: Long = 0L,
+    val nonExpertByteSize: Long = 0L
 )
 
 @Serializable
@@ -222,6 +224,12 @@ data class GgufModelMetadata(
     val vocabSize: Int,
     val parameterEstimate: Long,
     val embeddingAndHeadBytes: Long = 0L,
+    val expertCount: Int = 0,
+    val expertUsedCount: Int = 0,
+    val expertFeedForwardLength: Int = 0,
+    val expertSharedFeedForwardLength: Int = 0,
+    val hasSharedExpert: Boolean = false,
+    val totalExpertBytes: Long = 0L,
     val isDemoSynthetic: Boolean = false,
     val layerRanges: List<LayerRangeSpec> = emptyList(),
     val catalogId: String = "",
@@ -257,6 +265,9 @@ data class GgufModelMetadata(
 
     val contextLabel: String
         get() = if (contextLength >= 1024) "${contextLength / 1024}K" else contextLength.toString()
+
+    val isMoeModel: Boolean
+        get() = expertCount > 0 && expertUsedCount > 0
 
     // Estimated resident RAM for distributed shard planning
     val estimatedTotalWeightsBytes: Long

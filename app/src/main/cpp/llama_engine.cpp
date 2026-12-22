@@ -1,4 +1,5 @@
 #include "llama_engine.h"
+#include "ep_runtime.h"
 
 #include <android/log.h>
 #include <algorithm>
@@ -391,6 +392,7 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
         llama_model_free(model_);
         model_ = nullptr;
     }
+    epRuntime_.reset();
     loadedPath_.clear();
     cachedTokens_.clear();
     cleanupActiveRpcServersLocked();
@@ -400,6 +402,15 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
     llama_model_params mparams = llama_model_default_params();
     // Demand-map arch-marked lazy tensors (e.g., Gemma 4 per_layer_token_embd PLE) even under LOAD_MODE_NONE
     mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
+
+    const bool enableEp = (config.epMode != 0 && !config.epManifestJson.empty());
+    if (enableEp) {
+        epRuntime_ = std::make_unique<EpRuntime>();
+        if (!epRuntime_->configureFromJson(config.epManifestJson, static_cast<EpMode>(config.epMode))) {
+            LLOGE("EdgeMesh EP manifest parse failed; falling back to pure PP");
+            epRuntime_.reset();
+        }
+    }
 
     std::vector<ggml_backend_dev_t> rpcDevices;
     std::vector<float> normalizedSplits;
@@ -468,6 +479,14 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
               config.modelPath.c_str(), config.lowRamMode ? 1 : 0, config.useQ8KvCache ? 1 : 0);
     }
 
+    if (epRuntime_) {
+        const size_t nWorkers = useDistributedRpc ? config.rpcEndpoints.size() : 0;
+        epRuntime_->bindLoadingDevices(nWorkers > 0 ? rpcDevices.data() : nullptr, nWorkers);
+        mparams.ep_hooks = epRuntime_->hooks();
+        mparams.ep_ctx = epRuntime_.get();
+        LLOGI("EdgeMesh EP active (mode=%d, rpcWorkers=%zu)", config.epMode, nWorkers);
+    }
+
     const size_t availPrimaryRam = readAvailableSystemRamBytes();
     if (availPrimaryRam > 0 && availPrimaryRam < 600ULL * 1024ULL * 1024ULL) {
         lastError_ = "Insufficient free RAM on Primary device (< 600 MB available)";
@@ -532,6 +551,7 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
             lastError_ = "Insufficient cluster RAM — model weights exceeded safe memory budget on one or more devices";
         }
         LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
+        epRuntime_.reset();
         cleanupActiveRpcServersLocked();
         return false;
     }
@@ -587,6 +607,7 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
         LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
         llama_model_free(model_);
         model_ = nullptr;
+        epRuntime_.reset();
         cleanupActiveRpcServersLocked();
         return false;
     }
@@ -642,9 +663,35 @@ void LlamaRuntimeManager::unloadModel() {
         llama_model_free(model_);
         model_ = nullptr;
     }
+    epRuntime_.reset();
     loadedPath_.clear();
     cachedTokens_.clear();
     cleanupActiveRpcServersLocked();
+}
+
+void LlamaRuntimeManager::updateEpPeerTelemetry(
+        size_t deviceIndex,
+        double rttMs,
+        double throughputMbps,
+        uint64_t availableRamBytes,
+        int thermalLevel,
+        bool isHealthy) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!epRuntime_) return;
+    EpPeerMetrics m;
+    m.rttUs = std::max(50.0, rttMs * 1000.0);
+    // Mbps -> bytes / microsecond (1 Mbps = 0.125 bytes/us)
+    m.bandwidthBytesPerUs = std::max(1.0, throughputMbps * 0.125);
+    m.availableRamBytes = availableRamBytes;
+    m.thermalLevel = std::clamp(thermalLevel, 0, 4);
+    m.isHealthy = isHealthy;
+    epRuntime_->updatePeerMetrics(deviceIndex, m);
+}
+
+std::string LlamaRuntimeManager::getEpTelemetryJson() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!epRuntime_) return "{\"mode\":0}";
+    return epRuntime_->getTelemetryJson();
 }
 
 bool LlamaRuntimeManager::isModelLoaded() const {

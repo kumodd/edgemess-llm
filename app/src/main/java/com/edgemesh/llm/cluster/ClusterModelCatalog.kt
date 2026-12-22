@@ -32,6 +32,12 @@ object ClusterModelCatalog {
         val availableClusterRamBytes: Long
     )
 
+    data class DownloadPartSpec(
+        val fileName: String,
+        val downloadUrl: String,
+        val sizeBytes: Long
+    )
+
     data class CatalogSpec(
         val catalogId: String,
         val fileName: String,
@@ -53,10 +59,17 @@ object ClusterModelCatalog {
         val summaryDescription: String,
         val capabilities: List<ModelCapabilityTag>,
         val supportedAttachments: List<AttachmentCategory>,
-        val systemPromptPersona: String
+        val systemPromptPersona: String,
+        val headCount: Int = 16,
+        val headCountKv: Int = 4,
+        val expertCount: Int = 0,
+        val expertUsedCount: Int = 0,
+        val hasSharedExpert: Boolean = false,
+        val expertWeightFraction: Double = 0.0,
+        val extraDownloadParts: List<DownloadPartSpec> = emptyList()
     )
 
-    val FILTER_CATEGORIES = listOf("All", "Downloaded", "Gemma 4", "Qwen3", "Vision", "Reasoning", "Fast Edge")
+    val FILTER_CATEGORIES = listOf("All", "Downloaded", "MoE (PP+EP)", "Qwen4", "Gemma 4", "Qwen3", "Vision", "Reasoning", "Fast Edge")
 
     private val ALL_MULTIMODAL_ATTACHMENTS = listOf(
         AttachmentCategory.IMAGE,
@@ -72,6 +85,406 @@ object ClusterModelCatalog {
     )
 
     val BUILTIN_CATALOG: List<CatalogSpec> = listOf(
+        // ==================== MoE MODELS (HYBRID PP + EP) ====================
+        CatalogSpec(
+            catalogId = "granite-3.1-3b-a800m-moe",
+            fileName = "granite-3.1-3b-a800m-instruct-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/granite-3.1-3b-a800m-instruct-GGUF/resolve/main/granite-3.1-3b-a800m-instruct-Q4_K_M.gguf",
+            downloadSizeBytes = 2_016_888_384L,
+            displayName = "Granite-3.1-3B-A800M (MoE)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "3.3B / 0.8B Act",
+            familyLabel = "IBM Granite 3.1 MoE • 40 Experts (Top-8) • Fast 2-Phone Test",
+            architecture = "granitemoe",
+            quantizationLabel = "Q4_K_M",
+            layerCount = 32,
+            embeddingLength = 1536,
+            contextLength = 131072,
+            parameterEstimate = 3_300_000_000L,
+            estimatedWeightBytes = 2_016_888_384L,
+            recommendedMinNodes = 2,
+            summaryDescription = "Compact 40-expert MoE (8 active) ideal for testing hybrid Pipeline + Expert Parallelism immediately across 2 phones.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.GENERAL_CHAT,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.DOCUMENTS,
+                ModelCapabilityTag.DATA_ANALYSIS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are IBM Granite 3.1 MoE running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 24,
+            headCountKv = 8,
+            expertCount = 40,
+            expertUsedCount = 8,
+            expertWeightFraction = 0.85
+        ),
+        CatalogSpec(
+            catalogId = "olmoe-1b-7b-q2k",
+            fileName = "OLMoE-1B-7B-0924-Instruct-Q2_K.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/main/OLMoE-1B-7B-0924-Instruct-Q2_K.gguf",
+            downloadSizeBytes = 2_562_763_584L,
+            displayName = "OLMoE-1B-7B (MoE Q2_K)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "7B / 1.3B Act",
+            familyLabel = "AllenAI OLMoE • 64 Experts (Top-8) • 2-Phone PP+EP",
+            architecture = "olmoe",
+            quantizationLabel = "Q2_K",
+            layerCount = 16,
+            embeddingLength = 2048,
+            contextLength = 4096,
+            parameterEstimate = 6_920_000_000L,
+            estimatedWeightBytes = 2_562_763_584L,
+            recommendedMinNodes = 2,
+            summaryDescription = "6.9B total / 1.3B active 64-expert MoE quantized to Q2_K (2.56 GB) for fast hybrid PP + EP benchmarking on 2 phones.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.GENERAL_CHAT,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are AllenAI OLMoE-1B-7B running with hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 16,
+            headCountKv = 16,
+            expertCount = 64,
+            expertUsedCount = 8,
+            expertWeightFraction = 0.88
+        ),
+        CatalogSpec(
+            catalogId = "olmoe-1b-7b-q4km",
+            fileName = "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/main/OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf",
+            downloadSizeBytes = 4_213_513_024L,
+            displayName = "OLMoE-1B-7B (MoE Q4_K_M)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "7B / 1.3B Act",
+            familyLabel = "AllenAI OLMoE • 64 Experts (Top-8) • High Quality",
+            architecture = "olmoe",
+            quantizationLabel = "Q4_K_M",
+            layerCount = 16,
+            embeddingLength = 2048,
+            contextLength = 4096,
+            parameterEstimate = 6_920_000_000L,
+            estimatedWeightBytes = 4_213_513_024L,
+            recommendedMinNodes = 2,
+            summaryDescription = "Full Q4_K_M 64-expert MoE (4.21 GB) offering crisp quality across 2–3 phones with Expert Parallelism sharding.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.GENERAL_CHAT,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are AllenAI OLMoE-1B-7B (Q4_K_M) running with hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 16,
+            headCountKv = 16,
+            expertCount = 64,
+            expertUsedCount = 8,
+            expertWeightFraction = 0.88
+        ),
+        // ==================== QWEN4-35B-A3B (HYBRID PP + EP, 2-PART GGUF + LAZY PLE) ====================
+        CatalogSpec(
+            catalogId = "qwen4-35b-a3b-iq1s",
+            fileName = "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+            downloadUrl = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+            downloadSizeBytes = 21_272_334_624L,
+            displayName = "Qwen4-35B-A3B (MoE IQ1_S)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "35B / 3B Act",
+            familyLabel = "Alibaba Qwen4 (qwen4exp) • 256 Experts (Top-8) + Shared + PLE",
+            architecture = "qwen4exp",
+            quantizationLabel = "UD-IQ1_S",
+            layerCount = 40,
+            embeddingLength = 2048,
+            contextLength = 1048576,
+            parameterEstimate = 35_000_000_000L,
+            estimatedWeightBytes = 9_819_185_248L,
+            recommendedMinNodes = 4,
+            summaryDescription = "Qwen4 35B/3B active hybrid Gated DeltaNet + QSA + HC + 256E MoE. 2-part auto-download (9.75 GB RAM trunk + 11.52 GB lazy-mapped PLE Engram shard).",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.DEEP_REASONING,
+                ModelCapabilityTag.AGENTIC_TOOLS,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are Qwen4-35B-A3B (qwen4exp, 256-expert MoE) running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 16,
+            headCountKv = 2,
+            expertCount = 256,
+            expertUsedCount = 8,
+            hasSharedExpert = true,
+            expertWeightFraction = 0.90,
+            extraDownloadParts = listOf(
+                DownloadPartSpec(
+                    fileName = "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+                    downloadUrl = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+                    sizeBytes = 11_520_258_240L
+                )
+            )
+        ),
+        CatalogSpec(
+            catalogId = "qwen4-35b-a3b-iq2xxs",
+            fileName = "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+            downloadUrl = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+            downloadSizeBytes = 23_396_782_368L,
+            displayName = "Qwen4-35B-A3B (MoE IQ2_XXS)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "35B / 3B Act",
+            familyLabel = "Alibaba Qwen4 (qwen4exp) • 256 Experts (Top-8) • 4-Phone Target",
+            architecture = "qwen4exp",
+            quantizationLabel = "UD-IQ2_XXS",
+            layerCount = 40,
+            embeddingLength = 2048,
+            contextLength = 1048576,
+            parameterEstimate = 35_000_000_000L,
+            estimatedWeightBytes = 11_943_632_992L,
+            recommendedMinNodes = 4,
+            summaryDescription = "Qwen4 35B/3B active UD-IQ2_XXS (11.88 GB RAM trunk + 11.52 GB lazy PLE Engram shard). Auto-downloads both parts in 1 tap.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.DEEP_REASONING,
+                ModelCapabilityTag.AGENTIC_TOOLS,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are Qwen4-35B-A3B (qwen4exp, IQ2_XXS, 256-expert MoE) running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 16,
+            headCountKv = 2,
+            expertCount = 256,
+            expertUsedCount = 8,
+            hasSharedExpert = true,
+            expertWeightFraction = 0.90,
+            extraDownloadParts = listOf(
+                DownloadPartSpec(
+                    fileName = "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+                    downloadUrl = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+                    sizeBytes = 11_520_258_240L
+                )
+            )
+        ),
+        CatalogSpec(
+            catalogId = "qwen4-35b-a3b-q4km",
+            fileName = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            downloadUrl = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            downloadSizeBytes = 35_184_587_040L,
+            displayName = "Qwen4-35B-A3B (MoE Q4_K_M)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "35B / 3B Act",
+            familyLabel = "Alibaba Qwen4 (qwen4exp) • 256 Experts (Top-8) • High Precision",
+            architecture = "qwen4exp",
+            quantizationLabel = "UD-Q4_K_M",
+            layerCount = 40,
+            embeddingLength = 2048,
+            contextLength = 1048576,
+            parameterEstimate = 35_000_000_000L,
+            estimatedWeightBytes = 23_731_437_664L,
+            recommendedMinNodes = 8,
+            summaryDescription = "Full UD-Q4_K_M Qwen4 35B/3B active (23.66 GB RAM trunk + 11.52 GB lazy PLE shard). Exceeds 4 × 8 GB phones (EP planner flags deficit cleanly).",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.DEEP_REASONING,
+                ModelCapabilityTag.AGENTIC_TOOLS,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are Qwen4-35B-A3B (qwen4exp, Q4_K_M, 256-expert MoE) running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 16,
+            headCountKv = 2,
+            expertCount = 256,
+            expertUsedCount = 8,
+            hasSharedExpert = true,
+            expertWeightFraction = 0.90,
+            extraDownloadParts = listOf(
+                DownloadPartSpec(
+                    fileName = "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                    downloadUrl = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                    sizeBytes = 11_520_258_240L
+                )
+            )
+        ),
+        CatalogSpec(
+            catalogId = "deepseek-v2-lite-16b-q2k",
+            fileName = "DeepSeek-V2-Lite-Chat.Q2_K.gguf",
+            downloadUrl = "https://huggingface.co/mradermacher/DeepSeek-V2-Lite-Chat-GGUF/resolve/main/DeepSeek-V2-Lite-Chat.Q2_K.gguf",
+            downloadSizeBytes = 6_430_464_768L,
+            displayName = "DeepSeek-V2-Lite-16B (MoE)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "16B / 2.4B Act",
+            familyLabel = "DeepSeek-V2 MoE • 64 Experts (Top-6) + Shared Expert",
+            architecture = "deepseek2",
+            quantizationLabel = "Q2_K",
+            layerCount = 27,
+            embeddingLength = 2048,
+            contextLength = 163840,
+            parameterEstimate = 15_700_000_000L,
+            estimatedWeightBytes = 6_430_464_768L,
+            recommendedMinNodes = 3,
+            summaryDescription = "15.7B total / 2.4B active DeepSeek MoE with shared expert and 64 routed experts (Top-6), 6.43 GB for 3+ phones.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.DEEP_REASONING,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are DeepSeek-V2-Lite-16B running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 16,
+            headCountKv = 16,
+            expertCount = 64,
+            expertUsedCount = 6,
+            hasSharedExpert = true,
+            expertWeightFraction = 0.88
+        ),
+        CatalogSpec(
+            catalogId = "qwen3-30b-a3b-2507-iq1s",
+            fileName = "Qwen3-30B-A3B-Instruct-2507-UD-IQ1_S.gguf",
+            downloadUrl = "https://huggingface.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF/resolve/main/Qwen3-30B-A3B-Instruct-2507-UD-IQ1_S.gguf",
+            downloadSizeBytes = 9_045_725_600L,
+            displayName = "Qwen3-30B-A3B (MoE IQ1_S)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "30.5B / 3.3B Act",
+            familyLabel = "Alibaba Qwen3 MoE • 128 Experts (Top-8) • Ultra-Compact",
+            architecture = "qwen3moe",
+            quantizationLabel = "UD-IQ1_S",
+            layerCount = 48,
+            embeddingLength = 2048,
+            contextLength = 262144,
+            parameterEstimate = 30_500_000_000L,
+            estimatedWeightBytes = 9_045_725_600L,
+            recommendedMinNodes = 3,
+            summaryDescription = "30.5B total / 3.3B active 128-expert Qwen3 MoE in ultra-compact UD-IQ1_S (9.05 GB) for 3–4 × 8 GB phones.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.DEEP_REASONING,
+                ModelCapabilityTag.AGENTIC_TOOLS,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are Qwen3-30B-A3B running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 32,
+            headCountKv = 4,
+            expertCount = 128,
+            expertUsedCount = 8,
+            expertWeightFraction = 0.90
+        ),
+        CatalogSpec(
+            catalogId = "qwen3-30b-a3b-2507-iq2xxs",
+            fileName = "Qwen3-30B-A3B-Instruct-2507-UD-IQ2_XXS.gguf",
+            downloadUrl = "https://huggingface.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF/resolve/main/Qwen3-30B-A3B-Instruct-2507-UD-IQ2_XXS.gguf",
+            downloadSizeBytes = 10_341_814_688L,
+            displayName = "Qwen3-30B-A3B (MoE IQ2_XXS)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "30.5B / 3.3B Act",
+            familyLabel = "Alibaba Qwen3 MoE • 128 Experts (Top-8) • 4-Phone Target",
+            architecture = "qwen3moe",
+            quantizationLabel = "UD-IQ2_XXS",
+            layerCount = 48,
+            embeddingLength = 2048,
+            contextLength = 262144,
+            parameterEstimate = 30_500_000_000L,
+            estimatedWeightBytes = 10_341_814_688L,
+            recommendedMinNodes = 4,
+            summaryDescription = "30.5B total / 3.3B active 128-expert Qwen3 MoE in UD-IQ2_XXS (10.34 GB) — sweet spot for 4 × 8 GB phones under PP+EP.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.DEEP_REASONING,
+                ModelCapabilityTag.AGENTIC_TOOLS,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are Qwen3-30B-A3B (IQ2_XXS) running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 32,
+            headCountKv = 4,
+            expertCount = 128,
+            expertUsedCount = 8,
+            expertWeightFraction = 0.90
+        ),
+        CatalogSpec(
+            catalogId = "qwen35-35b-a3b-iq2xxs",
+            fileName = "Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+            downloadUrl = "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+            downloadSizeBytes = 10_656_955_008L,
+            displayName = "Qwen3.5-35B-A3B (MoE IQ2_XXS)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "35B / 3B Act",
+            familyLabel = "Alibaba Qwen3.5 MoE • 256 Experts (Top-8) + Shared Expert",
+            architecture = "qwen35moe",
+            quantizationLabel = "UD-IQ2_XXS",
+            layerCount = 40,
+            embeddingLength = 2048,
+            contextLength = 262144,
+            parameterEstimate = 35_000_000_000L,
+            estimatedWeightBytes = 10_656_955_008L,
+            recommendedMinNodes = 4,
+            summaryDescription = "35B / 3B active 256-expert hybrid DeltaNet MoE (single-file 10.66 GB UD-IQ2_XXS) designed for 4 × 8 GB phones under PP+EP.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.DEEP_REASONING,
+                ModelCapabilityTag.AGENTIC_TOOLS,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are Qwen3.5-35B-A3B (256-expert MoE) running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 16,
+            headCountKv = 2,
+            expertCount = 256,
+            expertUsedCount = 8,
+            hasSharedExpert = true,
+            expertWeightFraction = 0.90
+        ),
+        CatalogSpec(
+            catalogId = "qwen35-35b-a3b-q4km",
+            fileName = "Qwen3.5-35B-A3B-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/Qwen3.5-35B-A3B-Q4_K_M.gguf",
+            downloadSizeBytes = 22_016_023_168L,
+            displayName = "Qwen3.5-35B-A3B (MoE Q4_K_M)",
+            categoryGroup = "MoE (PP+EP)",
+            parameterDisplayOverride = "35B / 3B Act",
+            familyLabel = "Alibaba Qwen3.5 MoE • 256 Experts (Top-8) • High Precision",
+            architecture = "qwen35moe",
+            quantizationLabel = "Q4_K_M",
+            layerCount = 40,
+            embeddingLength = 2048,
+            contextLength = 262144,
+            parameterEstimate = 35_000_000_000L,
+            estimatedWeightBytes = 22_016_023_168L,
+            recommendedMinNodes = 7,
+            summaryDescription = "Full Q4_K_M 35B / 3B active 256-expert MoE (22.02 GB). Exceeds 4 × 8 GB phones (EP planner flags deficit cleanly); targets 7+ phones.",
+            capabilities = listOf(
+                ModelCapabilityTag.MOE_SPARSE,
+                ModelCapabilityTag.DEEP_REASONING,
+                ModelCapabilityTag.AGENTIC_TOOLS,
+                ModelCapabilityTag.CODING,
+                ModelCapabilityTag.MATH_LATEX,
+                ModelCapabilityTag.DOCUMENTS
+            ),
+            supportedAttachments = TEXT_AND_DOC_ATTACHMENTS,
+            systemPromptPersona = "You are Qwen3.5-35B-A3B (Q4_K_M, 256-expert MoE) running via hybrid Pipeline + Expert Parallelism on EdgeMesh.",
+            headCount = 16,
+            headCountKv = 2,
+            expertCount = 256,
+            expertUsedCount = 8,
+            hasSharedExpert = true,
+            expertWeightFraction = 0.90
+        ),
+
         // ==================== GOOGLE GEMMA 4 COMPLETE LINEUP ====================
         CatalogSpec(
             catalogId = "gemma-4-e2b-it",
@@ -192,7 +605,10 @@ object ClusterModelCatalog {
                 ModelCapabilityTag.DOCUMENTS
             ),
             supportedAttachments = ALL_MULTIMODAL_ATTACHMENTS,
-            systemPromptPersona = "You are Google Gemma 4 26B-A4B (Mixture-of-Experts, 3.8B active parameters) running on an offline EdgeMesh cluster. Provide crisp architectural insights, code, and LaTeX proofs."
+            systemPromptPersona = "You are Google Gemma 4 26B-A4B (Mixture-of-Experts, 3.8B active parameters) running on an offline EdgeMesh cluster. Provide crisp architectural insights, code, and LaTeX proofs.",
+            expertCount = 128,
+            expertUsedCount = 8,
+            expertWeightFraction = 0.88
         ),
         CatalogSpec(
             catalogId = "gemma-4-31b-it",
@@ -546,12 +962,28 @@ object ClusterModelCatalog {
         return canonical
     }
 
+    fun hasAllModelParts(spec: CatalogSpec, modelsDir: File): Boolean {
+        val primary = resolveExistingModelFile(spec, modelsDir)
+        if (!primary.exists() || primary.length() <= REAL_WEIGHTS_MIN_BYTES) {
+            return false
+        }
+        return spec.extraDownloadParts.all { part ->
+            val pf = File(modelsDir, part.fileName)
+            pf.exists() && pf.length() > REAL_WEIGHTS_MIN_BYTES
+        }
+    }
+
     /**
      * Builds an instant in-memory `GgufModelMetadata` descriptor for a catalog entry without blocking on disk I/O.
      */
     fun toVirtualMetadata(spec: CatalogSpec, modelsDir: File): GgufModelMetadata {
         val f = resolveExistingModelFile(spec, modelsDir)
-        val hasRealWeights = f.exists() && f.length() > REAL_WEIGHTS_MIN_BYTES
+        val hasRealWeights = hasAllModelParts(spec, modelsDir)
+        val totalOnDiskBytes = if (hasRealWeights) {
+            f.length() + spec.extraDownloadParts.sumOf { File(modelsDir, it.fileName).length() }
+        } else {
+            spec.downloadSizeBytes
+        }
         return GgufModelMetadata(
             filePath = f.absolutePath,
             modelName = spec.displayName,
@@ -562,10 +994,14 @@ object ClusterModelCatalog {
             layerCount = spec.layerCount,
             embeddingLength = spec.embeddingLength,
             contextLength = spec.contextLength,
-            headCount = 16,
-            headCountKv = 4,
+            headCount = spec.headCount,
+            headCountKv = spec.headCountKv,
             vocabSize = 262144,
             parameterEstimate = spec.parameterEstimate,
+            expertCount = spec.expertCount,
+            expertUsedCount = spec.expertUsedCount,
+            hasSharedExpert = spec.hasSharedExpert,
+            totalExpertBytes = (spec.estimatedWeightBytes * spec.expertWeightFraction).toLong(),
             isDemoSynthetic = !hasRealWeights,
             catalogId = spec.catalogId,
             parameterDisplayOverride = spec.parameterDisplayOverride,
@@ -575,7 +1011,7 @@ object ClusterModelCatalog {
             recommendedMinNodes = spec.recommendedMinNodes,
             estimatedWeightOverrideBytes = if (hasRealWeights) 0L else spec.estimatedWeightBytes,
             downloadUrl = spec.downloadUrl,
-            downloadSizeBytes = if (hasRealWeights) f.length() else spec.downloadSizeBytes,
+            downloadSizeBytes = totalOnDiskBytes,
             isDownloaded = hasRealWeights,
             capabilities = spec.capabilities,
             supportedAttachments = spec.supportedAttachments,
@@ -587,6 +1023,8 @@ object ClusterModelCatalog {
         return when (filterCategory) {
             "All" -> true
             "Downloaded" -> model.isDownloaded
+            "MoE (PP+EP)" -> model.isMoeModel || ModelCapabilityTag.MOE_SPARSE in model.capabilities
+            "Qwen4" -> model.architecture.contains("qwen4", ignoreCase = true) || model.modelName.contains("Qwen4", ignoreCase = true)
             "Vision" -> model.supportsVisionImages
             "Reasoning" -> ModelCapabilityTag.DEEP_REASONING in model.capabilities
             else -> model.categoryGroup.equals(filterCategory, ignoreCase = true)
@@ -609,6 +1047,10 @@ object ClusterModelCatalog {
                 modelName = matchedSpec.displayName,
                 quantizationLabel = if (!isRealOnDisk) matchedSpec.quantizationLabel else raw.quantizationLabel,
                 parameterEstimate = if (!isRealOnDisk || raw.parameterEstimate < 100_000_000L) matchedSpec.parameterEstimate else raw.parameterEstimate,
+                expertCount = if (!isRealOnDisk || raw.expertCount == 0) matchedSpec.expertCount else raw.expertCount,
+                expertUsedCount = if (!isRealOnDisk || raw.expertUsedCount == 0) matchedSpec.expertUsedCount else raw.expertUsedCount,
+                hasSharedExpert = if (!isRealOnDisk || raw.expertCount == 0) matchedSpec.hasSharedExpert else raw.hasSharedExpert,
+                totalExpertBytes = if (!isRealOnDisk || raw.totalExpertBytes == 0L) (raw.fileSizeBytes * matchedSpec.expertWeightFraction).toLong() else raw.totalExpertBytes,
                 catalogId = matchedSpec.catalogId,
                 parameterDisplayOverride = matchedSpec.parameterDisplayOverride,
                 categoryGroup = matchedSpec.categoryGroup,
