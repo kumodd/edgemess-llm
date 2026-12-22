@@ -2,6 +2,7 @@ package com.edgemesh.llm
 
 import com.edgemesh.llm.cluster.ShardPlanner
 import com.edgemesh.llm.cluster.WorkerNodeEngine
+import com.edgemesh.llm.model.ChatMessage
 import com.edgemesh.llm.model.DeviceCapability
 import com.edgemesh.llm.model.DeviceRole
 import com.edgemesh.llm.model.GgufModelMetadata
@@ -12,11 +13,13 @@ import com.edgemesh.llm.network.ModelTransferChannel
 import com.edgemesh.llm.network.TlsRpcTunnel
 import com.edgemesh.llm.security.EphemeralTlsIdentity
 import com.edgemesh.llm.security.PairingPayload
+import com.edgemesh.llm.service.NotificationUpdateThrottle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -136,10 +139,14 @@ class DistributedFixesTest {
     @Test
     fun `ephemeral tls identity validity is extended and expiry helper works`() {
         val id = EphemeralTlsIdentity.generate("test-node")
-        assertFalse("Fresh 30-day cert must not be expiring soon", id.isExpiringSoon())
-        assertTrue(
-            "31-day threshold must report expiring soon",
+        assertFalse("Fresh 365-day cert must not be expiring soon", id.isExpiringSoon())
+        assertFalse(
+            "31-day threshold must not report expiring soon for 365-day cert",
             id.isExpiringSoon(thresholdMs = 31L * 24L * 3600L * 1000L)
+        )
+        assertTrue(
+            "366-day threshold must report expiring soon",
+            id.isExpiringSoon(thresholdMs = 366L * 24L * 3600L * 1000L)
         )
     }
 
@@ -490,6 +497,259 @@ class DistributedFixesTest {
         assertFalse(decodedLegacy.isGenerating)
         assertEquals(-1, decodedLegacy.kvCachedTokens)
         assertEquals(0, decodedLegacy.kvMaxTokens)
+    }
+
+    @Test
+    fun `chat message rawKvContent deserializes with backward compatible default`() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacyMsgJson = """{"id":"m1","isUser":false,"text":"Answer","timestampMs":42}"""
+        val decodedLegacy = json.decodeFromString(ChatMessage.serializer(), legacyMsgJson)
+        assertEquals("", decodedLegacy.rawKvContent)
+
+        val msgWithKv = ChatMessage(
+            id = "m2",
+            isUser = false,
+            text = "Answer",
+            timestampMs = 43L,
+            rawKvContent = "<think>step</think>Answer"
+        )
+        val roundTrip = json.decodeFromString(
+            ChatMessage.serializer(),
+            json.encodeToString(ChatMessage.serializer(), msgWithKv)
+        )
+        assertEquals("<think>step</think>Answer", roundTrip.rawKvContent)
+    }
+
+    @Test
+    fun notificationUpdateThrottle_suppressesFrequentUpdatesAndAllowsStateChange() {
+        var nowMs = 1_000L
+        val throttle = NotificationUpdateThrottle(minIntervalMs = 30_000L, clockMs = { nowMs })
+
+        assertTrue(throttle.shouldNotify("assigned:READY:L0-L15"))
+        // Repeated same-state telemetry tick within 30s must be suppressed
+        nowMs = 2_000L
+        assertFalse(throttle.shouldNotify("assigned:READY:L0-L15"))
+        nowMs = 30_999L
+        assertFalse(throttle.shouldNotify("assigned:READY:L0-L15"))
+        // After 30s window, allow periodic refresh
+        nowMs = 31_000L
+        assertTrue(throttle.shouldNotify("assigned:READY:L0-L15"))
+        // Structural state change notifies immediately even 1ms later
+        nowMs = 31_001L
+        assertTrue(throttle.shouldNotify("reconnecting:true"))
+        // Force bypasses throttle
+        assertTrue(throttle.shouldNotify("reconnecting:true", force = true))
+    }
+
+    @Test
+    fun ephemeralTlsIdentity_validForAtLeast300DaysForMultiDayClusters() {
+        val identity = EphemeralTlsIdentity.generate("worker-ttl-test")
+        val validityMs = identity.certificate.notAfter.time - identity.certificate.notBefore.time
+        val minExpectedMs = 300L * 24L * 60L * 60L * 1000L
+        assertTrue("Expected certificate validity > 300 days, got ${validityMs / 86_400_000L} days", validityMs > minExpectedMs)
+        assertFalse(identity.isExpiringSoon())
+    }
+
+    @Test
+    fun controlMessage_memoryPressureClusterNotice_roundTrips() {
+        val original = ControlMessage.ClusterNotice(
+            code = "MEMORY_PRESSURE",
+            detail = "Worker worker-abc low memory; targetKvMax=1024"
+        )
+        val baos = ByteArrayOutputStream()
+        ControlFraming.writeFrame(DataOutputStream(baos), original)
+        val decoded = ControlFraming.readFrame(DataInputStream(ByteArrayInputStream(baos.toByteArray())))
+        assertEquals(original, decoded)
+    }
+
+    @Test
+    fun shardPlanner_usesNonUniformLayerRangesAndAllowsZeroLayerPrimaryFallback() {
+        val totalLayers = 8
+        // Non-uniform layers: first 4 layers are 80 MB each, last 4 layers are 200 MB each
+        val ranges = (0 until totalLayers).map { idx ->
+            val size = if (idx < 4) 80_000_000L else 200_000_000L
+            val start = 4096L + idx * 200_000_000L
+            com.edgemesh.llm.model.LayerRangeSpec(idx, start, start + size, size, 4)
+        }
+        val model = GgufModelMetadata(
+            filePath = "/tmp/nonuniform.gguf",
+            modelName = "NonUniform-8L",
+            architecture = "qwen3moe",
+            quantizationLabel = "Q4_K_M",
+            fileSizeBytes = 1_500_000_000L,
+            tensorDataOffset = 4096L,
+            layerCount = totalLayers,
+            embeddingLength = 2048,
+            contextLength = 4096,
+            headCount = 16,
+            headCountKv = 4,
+            headDim = 128,
+            vocabSize = 151936,
+            parameterEstimate = 3_000_000_000L,
+            embeddingAndHeadBytes = 300_000_000L,
+            layerRanges = ranges,
+            isDemoSynthetic = false
+        )
+
+        // Primary has ~1.25 GB free -> safe budget ~600 MB: fits primaryFixedOverhead (500 MB),
+        // NOT 500 MB + 1 layer + KV. Worker has 6 GB free and fits all 8 layers.
+        val tightPrimary = cap("p-embed", availableRam = 1_250_000_000L, role = DeviceRole.PRIMARY)
+        val roomyWorker = cap("w-all", availableRam = 6_000_000_000L, role = DeviceRole.WORKER)
+
+        val zeroLayerPlan = ShardPlanner.computePlan(
+            nodes = listOf(tightPrimary, roomyWorker),
+            model = model,
+            requestedContextTokens = 2048
+        )
+        assertTrue("Expected feasible with 0-layer Primary fallback", zeroLayerPlan.feasible)
+        val pAssign = zeroLayerPlan.assignments.first { it.nodeId == "p-embed" }
+        val wAssign = zeroLayerPlan.assignments.first { it.nodeId == "w-all" }
+        assertEquals(0, pAssign.layerCount)
+        assertEquals("Embed + Head", pAssign.layerLabel)
+        assertEquals(8, wAssign.layerCount)
+        assertEquals(0, wAssign.startLayer)
+        assertEquals(7, wAssign.endLayer)
+        // Exact sum of layers 0..7 = 4*80MB + 4*200MB = 1.12GB + worker overhead + KV
+        assertTrue(wAssign.estimatedRamBytes > 1_120_000_000L + ShardPlanner.WORKER_RUNTIME_OVERHEAD_BYTES)
+    }
+
+    @Test
+    fun shardPlanner_thermalShiftRespectsNeighborSafeRamBudget() {
+        val model = GgufModelMetadata(
+            filePath = "/tmp/thermal.gguf",
+            modelName = "ThermalTest-16L",
+            architecture = "llama",
+            quantizationLabel = "Q4_K_M",
+            fileSizeBytes = 2_000_000_000L,
+            tensorDataOffset = 4096L,
+            layerCount = 16,
+            embeddingLength = 2048,
+            contextLength = 4096,
+            headCount = 16,
+            headCountKv = 8,
+            headDim = 128,
+            vocabSize = 32000,
+            parameterEstimate = 3_000_000_000L,
+            embeddingAndHeadBytes = 200_000_000L,
+            isDemoSynthetic = false
+        )
+        val primary = cap("p", availableRam = 3_500_000_000L, role = DeviceRole.PRIMARY)
+        val hotWorker = cap("w-hot", availableRam = 3_500_000_000L, role = DeviceRole.WORKER)
+        val tightNeighbor = cap("w-tight", availableRam = 1_500_000_000L, role = DeviceRole.WORKER)
+
+        val plan = ShardPlanner.computePlan(
+            nodes = listOf(primary, hotWorker, tightNeighbor),
+            model = model,
+            requestedContextTokens = 2048
+        )
+        val shifted = ShardPlanner.planThermalLayerShift(
+            currentAssignments = plan.assignments,
+            overheatingNodeId = "w-hot",
+            model = model,
+            layersToOffload = 2,
+            nodeCapabilities = listOf(primary, hotWorker, tightNeighbor)
+        )
+        // Verify neighbor never exceeds its safe physical RAM budget
+        val tightAfter = shifted.first { it.nodeId == "w-tight" }
+        val tightSafe = ShardPlanner.safePhysicalRamBudgetBytes(DeviceRole.WORKER, tightNeighbor.availableRamBytes)
+        assertTrue(
+            "Tight neighbor must stay within safe RAM (${tightAfter.estimatedRamBytes} <= $tightSafe)",
+            tightAfter.estimatedRamBytes <= tightSafe
+        )
+        assertEquals(16, shifted.sumOf { it.layerCount })
+    }
+
+    @Test
+    fun workerNodeEngine_pruneRpcCacheDirectoryRemovesTmpAndEvictsOldest() {
+        val dir = Files.createTempDirectory("edgemesh_rpc_cache_test").toFile()
+        try {
+            val tmpFile = File(dir, "tmp_partial_123").apply { writeBytes(ByteArray(500)) }
+            val oldFile = File(dir, "0000000000000001").apply {
+                writeBytes(ByteArray(600))
+                setLastModified(1_000L)
+            }
+            val midFile = File(dir, "0000000000000002").apply {
+                writeBytes(ByteArray(600))
+                setLastModified(2_000L)
+            }
+            val newFile = File(dir, "0000000000000003").apply {
+                writeBytes(ByteArray(600))
+                setLastModified(3_000L)
+            }
+
+            val freed = WorkerNodeEngine.pruneRpcCacheDirectory(
+                cacheDir = dir,
+                maxBytes = 1_250L,
+                minFreeBytes = 1_000L,
+                freeSpaceBytesProvider = { Long.MAX_VALUE }
+            )
+
+            assertFalse("tmp_* file must be deleted", tmpFile.exists())
+            assertFalse("oldest file must be evicted", oldFile.exists())
+            assertTrue("mid file should remain", midFile.exists())
+            assertTrue("newest file should remain", newFile.exists())
+            assertEquals(1_100L, freed)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun shardPlanner_infeasiblePrimaryWithZeroCapStillGetsZeroLayersAndUsesExactLazyPleRanges() {
+        val totalLayers = 42
+        // Simulate real parsed Gemma-4-E4B-IT where fileSizeBytes=4.98 GB includes ~1.8 GB lazy PLE table,
+        // while blk.* layerRanges sum to only ~2.52 GB (60 MB/layer).
+        val perLayerExact = 60_000_000L
+        val ranges = (0 until totalLayers).map { idx ->
+            val start = 4096L + idx * perLayerExact
+            com.edgemesh.llm.model.LayerRangeSpec(idx, start, start + perLayerExact, perLayerExact, 6)
+        }
+        val model = GgufModelMetadata(
+            filePath = "/tmp/gemma4-e4b-lazy-ple.gguf",
+            modelName = "Gemma-4-E4B-IT",
+            architecture = "gemma4",
+            quantizationLabel = "Q4_K_M",
+            fileSizeBytes = 4_980_000_000L,
+            tensorDataOffset = 4096L,
+            layerCount = totalLayers,
+            embeddingLength = 2560,
+            contextLength = 8192,
+            headCount = 8,
+            headCountKv = 4,
+            headDim = 256,
+            slidingWindowSize = 512,
+            vocabSize = 262144,
+            parameterEstimate = 4_500_000_000L,
+            embeddingAndHeadBytes = 660_000_000L, // eager embd/head + 64 MB PLE working set
+            layerRanges = ranges,
+            isDemoSynthetic = false
+        )
+
+        // Case 1: Realistic CPH2401 + 2 workers -> now FEASIBLE with lazy PLE!
+        val primary = cap("p", availableRam = 3_020_000_000L, role = DeviceRole.PRIMARY)
+        val w1 = cap("w1", availableRam = 3_020_000_000L, role = DeviceRole.WORKER)
+        val w2 = cap("w2", availableRam = 2_960_000_000L, role = DeviceRole.WORKER)
+        val feasiblePlan = ShardPlanner.computePlan(
+            nodes = listOf(primary, w1, w2),
+            model = model,
+            requestedContextTokens = 2048
+        )
+        assertTrue("Gemma-4-E4B with lazy PLE must fit across 3x3GB-free phones", feasiblePlan.feasible)
+        assertEquals(60_000_000L, feasiblePlan.perLayerWeightBytes)
+        assertEquals(42, feasiblePlan.assignments.sumOf { it.layerCount })
+
+        // Case 2: Starved Primary (maxCaps[0] == 0) in an INFEASIBLE preview must STILL get 0 layers
+        // instead of dumping repeating layers onto Primary while workers have capacity.
+        val starvedPrimary = cap("p-starved", availableRam = 1_200_000_000L, role = DeviceRole.PRIMARY)
+        val infeasiblePlan = ShardPlanner.computePlan(
+            nodes = listOf(starvedPrimary, w1, w2),
+            model = model.copy(embeddingAndHeadBytes = 800_000_000L),
+            requestedContextTokens = 2048
+        )
+        assertFalse(infeasiblePlan.feasible)
+        val pAssign = infeasiblePlan.assignments.first { it.nodeId == "p-starved" }
+        assertEquals("Primary with maxCaps[0]==0 must not receive repeating layers", 0, pAssign.layerCount)
+        assertEquals(42, infeasiblePlan.assignments.filter { it.role == DeviceRole.WORKER }.sumOf { it.layerCount })
     }
 
     private fun cap(nodeId: String, availableRam: Long, role: DeviceRole) = DeviceCapability(

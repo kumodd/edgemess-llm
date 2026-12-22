@@ -290,7 +290,7 @@ data class ShardAssignment(
     val maxContextTokens: Int = 4096
 ) {
     val layerCount: Int get() = (endLayer - startLayer + 1).coerceAtLeast(0)
-    val layerLabel: String get() = "L$startLayer–L$endLayer"
+    val layerLabel: String get() = if (layerCount <= 0) "Embed + Head" else "L$startLayer–L$endLayer"
 }
 
 @Serializable
@@ -392,7 +392,8 @@ data class ChatMessage(
     val participatingNodes: Int = 1,
     val kvCacheHitTokens: Int = 0,
     val attachments: List<ChatAttachment> = emptyList(),
-    val modelNameUsed: String = ""
+    val modelNameUsed: String = "",
+    val rawKvContent: String = ""
 )
 
 @Serializable
@@ -413,7 +414,8 @@ data class ClusterAlert(
     val message: String,
     val affectedNodeId: String? = null,
     val actionLabel: String? = null,
-    val actionType: AlertActionType = AlertActionType.NONE
+    val actionType: AlertActionType = AlertActionType.NONE,
+    val dismissible: Boolean = true
 )
 
 @Serializable

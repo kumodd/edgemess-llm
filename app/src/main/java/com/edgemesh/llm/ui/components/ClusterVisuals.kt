@@ -23,8 +23,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -33,12 +36,17 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -702,6 +710,66 @@ fun TpsSparklineChart(
     }
 }
 
+@Composable
+fun CollapsibleAlertStrip(
+    alerts: List<ClusterAlert>,
+    onActionClick: (ClusterAlert) -> Unit,
+    onDismiss: ((ClusterAlert) -> Unit)? = null,
+    compactMode: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    if (alerts.isEmpty()) return
+    val tokens = EdgeMeshThemeTokens.colors
+    var expanded by remember(alerts.size) { mutableStateOf(false) }
+
+    val sorted = remember(alerts) {
+        alerts.sortedByDescending {
+            when (it.severity) {
+                AlertSeverity.CRITICAL -> 2
+                AlertSeverity.WARNING -> 1
+                AlertSeverity.INFO -> 0
+            }
+        }
+    }
+    val visibleAlerts = if (expanded || sorted.size == 1) sorted else sorted.take(1)
+    val hiddenCount = sorted.size - visibleAlerts.size
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        visibleAlerts.forEach { alert ->
+            AlertActionBanner(
+                alert = alert,
+                onActionClick = onActionClick,
+                onDismiss = onDismiss,
+                compact = compactMode
+            )
+        }
+        if (hiddenCount > 0 || (expanded && sorted.size > 1)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(
+                    onClick = { expanded = !expanded },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 28.dp)
+                ) {
+                    Text(
+                        text = if (expanded) "Show fewer" else "$hiddenCount more notice${if (hiddenCount == 1) "" else "s"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textSecondary
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = tokens.textSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
 /**
  * Actionable warning/critical banner for thermal throttling, low battery, and Worker disconnects (FR-13/14/15).
  */
@@ -709,62 +777,91 @@ fun TpsSparklineChart(
 fun AlertActionBanner(
     alert: ClusterAlert,
     onActionClick: (ClusterAlert) -> Unit,
+    onDismiss: ((ClusterAlert) -> Unit)? = null,
+    compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val tokens = EdgeMeshThemeTokens.colors
     val (bg, border, accent, icon) = when (alert.severity) {
         AlertSeverity.CRITICAL -> Quad(tokens.faultRedDim, tokens.faultRed, tokens.faultRed, Icons.Rounded.ErrorOutline)
         AlertSeverity.WARNING -> Quad(tokens.thermalAmberDim, tokens.thermalAmber, tokens.thermalAmber, Icons.Rounded.WarningAmber)
-        AlertSeverity.INFO -> Quad(tokens.pipelineCyanDim, tokens.pipelineCyan, tokens.pipelineCyan, Icons.Rounded.Info)
+        AlertSeverity.INFO -> Quad(tokens.surfaceElevated, tokens.borderStrong, tokens.textSecondary, Icons.Rounded.Info)
     }
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = bg.copy(alpha = 0.85f)),
-        border = BorderStroke(0.5.dp, border.copy(alpha = 0.5f)),
-        shape = RoundedCornerShape(14.dp)
+        colors = CardDefaults.cardColors(containerColor = bg.copy(alpha = if (alert.severity == AlertSeverity.INFO) 0.95f else 0.78f)),
+        border = BorderStroke(0.5.dp, border.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(12.dp)
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = if (compact) 8.dp else 10.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
+        ) {
+            Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(
                     imageVector = icon,
                     contentDescription = alert.severity.name,
                     tint = accent,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(if (compact) 16.dp else 18.dp)
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = alert.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = tokens.textPrimary
+                        style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleSmall,
+                        color = tokens.textPrimary,
+                        maxLines = if (compact) 1 else 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = alert.message,
                         style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textPrimary.copy(alpha = 0.88f)
+                        color = tokens.textPrimary.copy(alpha = 0.85f),
+                        maxLines = if (compact) 2 else 4,
+                        overflow = TextOverflow.Ellipsis
                     )
+                }
+                if (alert.dismissible && onDismiss != null) {
+                    IconButton(
+                        onClick = { onDismiss(alert) },
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss notice",
+                            tint = tokens.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
             if (!alert.actionLabel.isNullOrBlank()) {
-                Button(
-                    onClick = { onActionClick(alert) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 42.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = accent,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                val actionBg = if (alert.severity == AlertSeverity.INFO) tokens.primaryAction else accent
+                val actionFg = if (alert.severity == AlertSeverity.INFO) tokens.onPrimaryAction else Color.White
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
                 ) {
-                    Text(
-                        text = alert.actionLabel,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Button(
+                        onClick = { onActionClick(alert) },
+                        modifier = Modifier.heightIn(min = 34.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = actionBg,
+                            contentColor = actionFg
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = alert.actionLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

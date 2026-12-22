@@ -1,5 +1,6 @@
 package com.edgemesh.llm.cluster
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -31,6 +32,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -71,6 +73,7 @@ class WorkerNodeEngine(
         val connectionState: NodeConnectionState = NodeConnectionState.DISCOVERED,
         val isSessionActive: Boolean = false,
         val isAutoReconnecting: Boolean = false,
+        val isStandbyReconnecting: Boolean = false,
         val reconnectAttempt: Int = 0,
         val maxReconnectAttempts: Int = MAX_RECONNECT_ATTEMPTS,
         val clusterId: String = "",
@@ -137,6 +140,9 @@ class WorkerNodeEngine(
     private var autoReconnectEnabled: Boolean = false
 
     @Volatile
+    private var hasEstablishedSession: Boolean = false
+
+    @Volatile
     private var nativeHandle: Long = -1L
 
     @Volatile
@@ -177,6 +183,7 @@ class WorkerNodeEngine(
             }.getOrNull()?.takeUnless { it.isExpiringSoon() }
         } else null
 
+        hasEstablishedSession = true
         connectToPrimary(
             payload = ws.pairingPayload,
             restoredIdentity = restoredIdentity
@@ -353,12 +360,18 @@ class WorkerNodeEngine(
                     val rPort = rpcTlsIngress?.boundPort ?: 0
 
                     if (attempt > 0) {
+                        val inStandby = attempt >= MAX_RECONNECT_ATTEMPTS && hasEstablishedSession
                         _state.update {
                             it.copy(
                                 isAutoReconnecting = true,
+                                isStandbyReconnecting = inStandby,
                                 reconnectAttempt = attempt,
                                 primaryHost = currentHost,
-                                statusMessage = "Reconnecting to ${payload.clusterId} ($currentHost)… [attempt $attempt/$MAX_RECONNECT_ATTEMPTS]"
+                                statusMessage = if (inStandby) {
+                                    "Standby reconnect to ${payload.clusterId} ($currentHost)… [attempt $attempt]"
+                                } else {
+                                    "Reconnecting to ${payload.clusterId} ($currentHost)… [attempt $attempt/$MAX_RECONNECT_ATTEMPTS]"
+                                }
                             )
                         }
                     }
@@ -371,7 +384,7 @@ class WorkerNodeEngine(
                     )
                     socket.tcpNoDelay = true
                     socket.keepAlive = true
-                    socket.soTimeout = 22_000 // Detect silent half-open dead Wi-Fi sockets cleanly
+                    socket.soTimeout = 35_000 // Detect silent half-open dead Wi-Fi sockets cleanly (tolerates Doze/idle polls)
                     controlSocket = socket
 
                     val peerPrimaryFp = EphemeralTlsIdentity.extractPeerFingerprint(socket)
@@ -463,12 +476,14 @@ class WorkerNodeEngine(
 
                     // Connected & authenticated! Reset backoff counter
                     attempt = 0
+                    hasEstablishedSession = true
                     val alreadyHasLoadedShard = nativeHandle > 0L
                     _state.update {
                         it.copy(
                             connectionState = if (alreadyHasLoadedShard) NodeConnectionState.READY else NodeConnectionState.AUTHENTICATED,
                             isSessionActive = true,
                             isAutoReconnecting = false,
+                            isStandbyReconnecting = false,
                             reconnectAttempt = 0,
                             primaryHost = currentHost,
                             tlsCipherSuite = cipher,
@@ -512,8 +527,8 @@ class WorkerNodeEngine(
                     if (!autoReconnectEnabled || !isActive) break
 
                     attempt++
-                    if (attempt >= MAX_RECONNECT_ATTEMPTS) {
-                        Log.e("EdgeMeshWorker", "Reached max reconnect attempts ($MAX_RECONNECT_ATTEMPTS); stopping")
+                    if (attempt >= MAX_RECONNECT_ATTEMPTS && !hasEstablishedSession) {
+                        Log.e("EdgeMeshWorker", "Reached max initial reconnect attempts ($MAX_RECONNECT_ATTEMPTS); stopping")
                         autoReconnectEnabled = false
                         sessionStore?.clearActiveSession()
                         _state.update {
@@ -521,6 +536,7 @@ class WorkerNodeEngine(
                                 connectionState = NodeConnectionState.DISCONNECTED,
                                 isSessionActive = false,
                                 isAutoReconnecting = false,
+                                isStandbyReconnecting = false,
                                 reconnectAttempt = attempt,
                                 statusMessage = "Connection stopped after $MAX_RECONNECT_ATTEMPTS attempts",
                                 errorMessage = "Could not connect to ${payload.clusterId} ($lastTriedHost) after $MAX_RECONNECT_ATTEMPTS retries: ${e.message ?: "network unreachable"}. Verify both phones have Wi-Fi enabled and re-scan the Primary QR code."
@@ -530,17 +546,31 @@ class WorkerNodeEngine(
                     }
 
                     wifiManager?.startPeerDiscovery()
-                    val backoffMs = when {
-                        attempt <= 2 -> 1000L
-                        attempt <= 5 -> 2000L
-                        else -> 3500L
+                    val inStandby = attempt >= MAX_RECONNECT_ATTEMPTS && hasEstablishedSession
+                    val backoffMs = if (inStandby) {
+                        when (attempt - MAX_RECONNECT_ATTEMPTS) {
+                            0 -> 10_000L
+                            1 -> 20_000L
+                            else -> 30_000L
+                        }
+                    } else {
+                        when {
+                            attempt <= 2 -> 1000L
+                            attempt <= 5 -> 2000L
+                            else -> 3500L
+                        }
                     }
                     _state.update {
                         it.copy(
                             isSessionActive = true,
                             isAutoReconnecting = true,
+                            isStandbyReconnecting = inStandby,
                             reconnectAttempt = attempt,
-                            statusMessage = "Connection interrupted — retrying ($attempt/$MAX_RECONNECT_ATTEMPTS) in ${backoffMs / 1000.0}s…"
+                            statusMessage = if (inStandby) {
+                                "Standby — waiting for Primary (retrying in ${backoffMs / 1000}s)…"
+                            } else {
+                                "Connection interrupted — retrying ($attempt/$MAX_RECONNECT_ATTEMPTS) in ${backoffMs / 1000.0}s…"
+                            }
                         )
                     }
                     withTimeoutOrNull(backoffMs) {
@@ -678,7 +708,8 @@ class WorkerNodeEngine(
         if (!NativeInferenceBridge.isNativeLoaded) return
         if (rpcServerHandle <= 0L) {
             val cacheDir = File(appContext.filesDir, "worker_rpc_cache/${this@WorkerNodeEngine.nodeId}").apply { mkdirs() }
-            val nThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            pruneRpcCacheDirectory(cacheDir)
+            val nThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
             val safeLimit = ShardPlanner.safePhysicalRamBudgetBytes(
                 role = DeviceRole.WORKER,
                 availableRamBytes = availableRamBytes
@@ -733,11 +764,30 @@ class WorkerNodeEngine(
                 if (a.transferBytes == 0L) {
                     val id = tlsIdentity
                     val listenAddr = if (preferLoopback) InetAddress.getByName("127.0.0.1") else InetAddress.getByName("0.0.0.0")
-                    if (id != null && (rpcServerHandle <= 0L || rpcTlsIngress == null)) {
-                        ensureRpcWorkerRunning(id, listenAddr, _state.value.capability?.availableRamBytes ?: 3_000_000_000L)
+                    val cacheDir = File(appContext.filesDir, "worker_rpc_cache/${this@WorkerNodeEngine.nodeId}").apply { mkdirs() }
+                    pruneRpcCacheDirectory(cacheDir)
+                    val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    val memInfo = ActivityManager.MemoryInfo()
+                    am?.getMemoryInfo(memInfo)
+                    val selfRss = NativeInferenceBridge.getProcessRssBytes()
+                    val reclaimableSelf = (selfRss - 180_000_000L).coerceAtLeast(0L)
+                    val freshAvail = if (memInfo.availMem > 0L) {
+                        (memInfo.availMem + reclaimableSelf).coerceAtMost(memInfo.totalMem.coerceAtLeast(memInfo.availMem))
+                    } else {
+                        _state.value.capability?.availableRamBytes ?: 3_000_000_000L
                     }
-                    // Evict any wedged half-open client blocking rpc_server_accept_loop before Primary connects
+                    val freshSafeLimit = ShardPlanner.safePhysicalRamBudgetBytes(
+                        role = DeviceRole.WORKER,
+                        availableRamBytes = freshAvail
+                    ).coerceAtLeast(256_000_000L)
+                    if (id != null && (rpcServerHandle <= 0L || rpcTlsIngress == null)) {
+                        ensureRpcWorkerRunning(id, listenAddr, freshAvail)
+                    } else if (rpcServerHandle > 0L) {
+                        NativeInferenceBridge.updateRpcWorkerMemLimit(rpcServerHandle, freshSafeLimit)
+                    }
+                    // Evict any wedged half-open client blocking rpc_server_accept_loop and let it exit cleanly before Primary connects
                     rpcTlsIngress?.closeActiveClients()
+                    delay(80L)
                     rpcTlsIngress?.resetTransferStats()
                     rpcKvCachedTokens = 0
                     rpcKvMaxTokens = a.maxContextTokens
@@ -1129,15 +1179,30 @@ class WorkerNodeEngine(
 
     fun onCriticalMemoryPressure() {
         val h = nativeHandle
-        if (h > 0L) {
+        val reduced = if (h > 0L) {
             val current = NativeInferenceBridge.getShardTelemetry(h).kvMaxTokens
-            val reduced = (current / 2).coerceAtLeast(256)
-            NativeInferenceBridge.shrinkKvCache(h, reduced)
-            memoryPressureTrimmed = true
-            _state.update {
-                it.copy(
-                    kvMaxTokens = reduced,
-                    statusMessage = "OS memory pressure — KV-cache shrunk to $reduced tokens"
+            val target = (current / 2).coerceAtLeast(256)
+            NativeInferenceBridge.shrinkKvCache(h, target)
+            target
+        } else {
+            val target = (rpcKvMaxTokens / 2).coerceAtLeast(256)
+            rpcKvMaxTokens = target
+            target
+        }
+        memoryPressureTrimmed = true
+        _state.update {
+            it.copy(
+                kvMaxTokens = reduced,
+                statusMessage = "OS memory pressure — KV-cache shrunk to $reduced tokens"
+            )
+        }
+        scope.launch {
+            runCatching {
+                sendControl(
+                    ControlMessage.ClusterNotice(
+                        code = "MEMORY_PRESSURE",
+                        detail = "Worker $nodeId low memory; targetKvMax=$reduced"
+                    )
                 )
             }
         }
@@ -1159,6 +1224,7 @@ class WorkerNodeEngine(
                 connectionState = NodeConnectionState.DISCONNECTED,
                 isSessionActive = false,
                 isAutoReconnecting = false,
+                isStandbyReconnecting = false,
                 isGenerating = false,
                 inferencePhase = "",
                 statusMessage = "Disconnected"
@@ -1169,6 +1235,7 @@ class WorkerNodeEngine(
     private fun stopSupervisorInternal(clearSession: Boolean) {
         autoReconnectEnabled = false
         if (clearSession) {
+            hasEstablishedSession = false
             unregisterNetworkCallback()
             sessionStore?.clearActiveSession()
             val h = nativeHandle
@@ -1205,5 +1272,57 @@ class WorkerNodeEngine(
 
     companion object {
         const val MAX_RECONNECT_ATTEMPTS = 25
+        const val DEFAULT_RPC_CACHE_MAX_BYTES = 3_000_000_000L
+        const val DEFAULT_RPC_CACHE_MIN_FREE_BYTES = 1_500_000_000L
+
+        /**
+         * Prunes stale `tmp_*` files and LRU-evicts oldest cached tensor files from [cacheDir]
+         * so multi-day model switching never exhausts Worker device storage.
+         */
+        fun pruneRpcCacheDirectory(
+            cacheDir: File,
+            maxBytes: Long = DEFAULT_RPC_CACHE_MAX_BYTES,
+            minFreeBytes: Long = DEFAULT_RPC_CACHE_MIN_FREE_BYTES,
+            freeSpaceBytesProvider: () -> Long = { runCatching { cacheDir.usableSpace }.getOrDefault(Long.MAX_VALUE) }
+        ): Long {
+            if (!cacheDir.exists() || !cacheDir.isDirectory) return 0L
+            val allFiles = cacheDir.listFiles { f -> f.isFile }?.toMutableList() ?: return 0L
+            var freedBytes = 0L
+
+            // Always remove abandoned temp files from interrupted transfers
+            val iter = allFiles.iterator()
+            while (iter.hasNext()) {
+                val f = iter.next()
+                if (f.name.startsWith("tmp_")) {
+                    val len = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) {
+                        freedBytes += len
+                    }
+                    iter.remove()
+                }
+            }
+
+            val freeNow = freeSpaceBytesProvider()
+            val effectiveCap = when {
+                freeNow < minFreeBytes -> 0L
+                freeNow < Long.MAX_VALUE / 4 -> minOf(maxBytes, (freeNow / 4L).coerceAtLeast(256_000_000L))
+                else -> maxBytes
+            }
+
+            var totalBytes = allFiles.sumOf { it.length() }
+            if (totalBytes <= effectiveCap) return freedBytes
+
+            // Evict oldest modified files first (LRU approximation across Android filesystems)
+            val oldestFirst = allFiles.sortedBy { it.lastModified() }
+            for (f in oldestFirst) {
+                if (totalBytes <= effectiveCap) break
+                val len = f.length()
+                if (runCatching { f.delete() }.getOrDefault(false)) {
+                    totalBytes -= len
+                    freedBytes += len
+                }
+            }
+            return freedBytes
+        }
     }
 }

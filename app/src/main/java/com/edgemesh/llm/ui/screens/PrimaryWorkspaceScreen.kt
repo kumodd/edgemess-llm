@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -115,10 +116,10 @@ import com.edgemesh.llm.model.GgufModelMetadata
 import com.edgemesh.llm.model.InferenceSettings
 import com.edgemesh.llm.model.NodeConnectionState
 import com.edgemesh.llm.model.NodeParticipationMode
-import com.edgemesh.llm.ui.components.AlertActionBanner
 import com.edgemesh.llm.ui.components.AttachmentPickerSheet
 import com.edgemesh.llm.ui.components.ClusterDynamicSummaryCard
 import com.edgemesh.llm.ui.components.ClusterScalingControlsCard
+import com.edgemesh.llm.ui.components.CollapsibleAlertStrip
 import com.edgemesh.llm.ui.components.DeviceDetailsDialog
 import com.edgemesh.llm.ui.components.DiscoveredPeerItemCard
 import com.edgemesh.llm.ui.components.DynamicClusterNodeCard
@@ -154,8 +155,11 @@ fun PrimaryWorkspaceScreen(
     onClearConversation: () -> Unit,
     onUpdateSettings: ((InferenceSettings) -> InferenceSettings) -> Unit,
     onHandleAlertAction: (ClusterAlert) -> Unit,
+    onDismissAlert: (ClusterAlert) -> Unit = {},
     onSimulateDisconnect: (String) -> Unit,
     onOpenClusterSetup: () -> Unit,
+    isBatteryOptimizationExempt: Boolean = true,
+    onRequestBatteryOptimizationExemption: () -> Unit = {},
     onSwitchModel: (GgufModelMetadata) -> Unit = {},
     onDownloadModel: (GgufModelMetadata, Boolean) -> Unit = { _, _ -> },
     onDownloadCustomUrl: (url: String, fileName: String?, token: String?) -> Unit = { _, _, _ -> },
@@ -325,6 +329,7 @@ fun PrimaryWorkspaceScreen(
                     onSendPrompt = onSendPrompt,
                     onStopGeneration = onStopGeneration,
                     onHandleAlertAction = onHandleAlertAction,
+                    onDismissAlert = onDismissAlert,
                     onOpenAttachmentSheet = { showAttachmentSheet = true },
                     onRemoveAttachment = onRemoveAttachment,
                     onOpenClusterDetails = { activeView = WorkspaceView.CLUSTER }
@@ -342,12 +347,15 @@ fun PrimaryWorkspaceScreen(
                         onClearConversation()
                         activeView = WorkspaceView.CHAT
                     },
-                    onShutdownCluster = onShutdownCluster
+                    onShutdownCluster = onShutdownCluster,
+                    isBatteryOptimizationExempt = isBatteryOptimizationExempt,
+                    onRequestBatteryOptimizationExemption = onRequestBatteryOptimizationExemption
                 )
                 WorkspaceView.CLUSTER -> ClusterDashboardTab(
                     state = state,
                     isDiscoveringPeers = isDiscoveringPeers,
                     onHandleAlertAction = onHandleAlertAction,
+                    onDismissAlert = onDismissAlert,
                     onSimulateDisconnect = onSimulateDisconnect,
                     onDisconnectDevice = onDisconnectDevice,
                     onToggleParticipation = onToggleParticipation,
@@ -423,6 +431,7 @@ private fun ChatTabContent(
     onSendPrompt: (String) -> Unit,
     onStopGeneration: () -> Unit,
     onHandleAlertAction: (ClusterAlert) -> Unit,
+    onDismissAlert: (ClusterAlert) -> Unit = {},
     onOpenAttachmentSheet: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onOpenClusterDetails: () -> Unit = {}
@@ -482,16 +491,13 @@ private fun ChatTabContent(
             .imePadding()
     ) {
         if (state.alerts.isNotEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                state.alerts.take(2).forEach { alert ->
-                    AlertActionBanner(alert = alert, onActionClick = onHandleAlertAction)
-                }
-            }
+            CollapsibleAlertStrip(
+                alerts = state.alerts,
+                onActionClick = onHandleAlertAction,
+                onDismiss = onDismissAlert,
+                compactMode = true,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
         }
 
         // Chat stream + floating "Jump to bottom" button
@@ -947,6 +953,7 @@ private fun ClusterDashboardTab(
     state: PrimaryClusterCoordinator.CoordinatorUiState,
     isDiscoveringPeers: Boolean = false,
     onHandleAlertAction: (ClusterAlert) -> Unit,
+    onDismissAlert: (ClusterAlert) -> Unit = {},
     onSimulateDisconnect: (String) -> Unit,
     onDisconnectDevice: (String) -> Unit = {},
     onToggleParticipation: (String, NodeParticipationMode) -> Unit = { _, _ -> },
@@ -971,8 +978,12 @@ private fun ClusterDashboardTab(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        state.alerts.forEach { alert ->
-            AlertActionBanner(alert = alert, onActionClick = onHandleAlertAction)
+        if (state.alerts.isNotEmpty()) {
+            CollapsibleAlertStrip(
+                alerts = state.alerts,
+                onActionClick = onHandleAlertAction,
+                onDismiss = onDismissAlert
+            )
         }
 
         ClusterDynamicSummaryCard(
@@ -1441,7 +1452,9 @@ private fun WorkspaceSettingsScreen(
     onOpenModelSwitcher: () -> Unit,
     onOpenSampling: () -> Unit,
     onClearConversation: () -> Unit,
-    onShutdownCluster: () -> Unit
+    onShutdownCluster: () -> Unit,
+    isBatteryOptimizationExempt: Boolean = true,
+    onRequestBatteryOptimizationExemption: () -> Unit = {}
 ) {
     val tokens = EdgeMeshThemeTokens.colors
     val h = state.health
@@ -1546,6 +1559,17 @@ private fun WorkspaceSettingsScreen(
                         title = "Pairing & Cluster Setup",
                         subtitle = "Manage devices, QR code & RAM allocation",
                         onClick = onOpenClusterSetup
+                    )
+                    HorizontalDivider(thickness = 0.5.dp, color = tokens.borderSubtle)
+                    SettingsRowItem(
+                        icon = Icons.Rounded.Bolt,
+                        title = "Background & Power",
+                        subtitle = if (isBatteryOptimizationExempt) {
+                            "Unrestricted (Multi-day background ready)"
+                        } else {
+                            "Optimized — tap to allow Unrestricted background"
+                        },
+                        onClick = onRequestBatteryOptimizationExemption
                     )
                 }
             }

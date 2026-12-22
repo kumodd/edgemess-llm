@@ -202,12 +202,23 @@ fun ClusterFeasibilityHeroCard(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = tokens.textMuted
                             )
+                            val capacityReadout = if (
+                                overview.status == ClusterFeasibilityStatus.INSUFFICIENT &&
+                                overview.bottleneckDeviceNames.isNotEmpty() &&
+                                overview.allocatableLayerCapacity >= req.layerCount
+                            ) {
+                                "Cap Exceeded"
+                            } else {
+                                "${overview.allocatableLayerCapacity} / ${req.layerCount} L"
+                            }
                             Text(
-                                text = "${overview.allocatableLayerCapacity} / ${req.layerCount} L",
+                                text = capacityReadout,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
-                                color = accent
+                                color = accent,
+                                maxLines = 1,
+                                softWrap = false
                             )
                             MetricLine("Safe Cap", ShardPlanner.formatGb(overview.activeSafeBudgetBytes), tokens.meshGreen)
                             MetricLine("Raw Free", ShardPlanner.formatGb(overview.cumulativeAvailableRamBytes), tokens.textSecondary)
@@ -579,7 +590,9 @@ fun LayerDistributionPreviewCard(
             if (plan != null && plan.assignments.isNotEmpty()) {
                 LayerSplitBar(assignments = plan.assignments)
 
-                val activePreviews = overview.devicePreviews.filter { it.isActive && it.assignedLayerCount > 0 }
+                val activePreviews = overview.devicePreviews.filter {
+                    it.isActive && (it.assignedLayerCount > 0 || it.includesEmbeddingAndHead)
+                }
                 activePreviews.forEachIndexed { idx, dev ->
                     val swatch = palette[idx % palette.size]
                     val fitColor = when (dev.fitStatus) {
@@ -626,7 +639,8 @@ fun LayerDistributionPreviewCard(
                                         style = MaterialTheme.typography.titleSmall,
                                         color = tokens.textPrimary,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (dev.includesEmbeddingAndHead) {
                                         Surface(color = tokens.meshGreenDim, shape = RoundedCornerShape(6.dp)) {
@@ -634,6 +648,8 @@ fun LayerDistributionPreviewCard(
                                                 text = "Embed+Head",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = tokens.meshGreen,
+                                                maxLines = 1,
+                                                softWrap = false,
                                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                             )
                                         }
@@ -649,6 +665,8 @@ fun LayerDistributionPreviewCard(
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = fitColor,
+                                        maxLines = 1,
+                                        softWrap = false,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
                                 }
@@ -660,7 +678,11 @@ fun LayerDistributionPreviewCard(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "L${dev.assignedStartLayer}–L${dev.assignedEndLayer} (${dev.assignedLayerCount} layers)",
+                                    text = if (dev.assignedLayerCount <= 0) {
+                                        "Embed + Head only"
+                                    } else {
+                                        "L${dev.assignedStartLayer}–L${dev.assignedEndLayer} (${dev.assignedLayerCount}L)"
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = tokens.textSecondary,
                                     maxLines = 1,

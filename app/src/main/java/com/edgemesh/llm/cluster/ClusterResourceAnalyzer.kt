@@ -89,7 +89,8 @@ object ClusterResourceAnalyzer {
         nodes: List<ClusterNodeState>,
         model: GgufModelMetadata?,
         requestedContextTokens: Int,
-        maxDevices: Int
+        maxDevices: Int,
+        modelCurrentlyLoaded: Boolean = false
     ): ClusterResourceOverview {
         val onlineNodes = nodes.filter { it.isOnline }
         val offlineNodes = nodes.filterNot { it.isOnline }
@@ -100,9 +101,15 @@ object ClusterResourceAnalyzer {
 
         fun liveRamOf(node: ClusterNodeState): Pair<Long, Long> {
             val total = node.capability.totalRamBytes.coerceAtLeast(1L)
-            val avail = (node.telemetry?.availableRamBytes?.takeIf { it > 0L } ?: node.capability.availableRamBytes)
+            val rawAvail = (node.telemetry?.availableRamBytes?.takeIf { it > 0L } ?: node.capability.availableRamBytes)
                 .coerceIn(0L, total)
-            return total to avail
+            val reclaimable = if (modelCurrentlyLoaded && node.shardAssignment != null && node.telemetry != null) {
+                (node.telemetry.usedShardRamBytes - 180_000_000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val effectiveAvail = (rawAvail + reclaimable).coerceIn(0L, total)
+            return total to effectiveAvail
         }
 
         val cumTotal = onlineNodes.sumOf { liveRamOf(it).first }
@@ -301,7 +308,11 @@ object ClusterResourceAnalyzer {
                         2.0f
                     }
                     val primaryMinNeeded = if (node.role == DeviceRole.PRIMARY && plan != null) {
-                        plan.primaryFixedOverheadBytes + plan.perLayerWeightBytes + plan.kvBytesPerLayer
+                        if (assign.layerCount == 0) {
+                            plan.primaryFixedOverheadBytes
+                        } else {
+                            plan.primaryFixedOverheadBytes + plan.perLayerWeightBytes + plan.kvBytesPerLayer
+                        }
                     } else 0L
                     val overLimit = estTotal > effectiveSafe ||
                         (node.role == DeviceRole.PRIMARY && primaryMinNeeded > effectiveSafe)
@@ -310,7 +321,7 @@ object ClusterResourceAnalyzer {
                             bottlenecks += node.deviceName
                             DeviceFitStatus.OVER_LIMIT
                         }
-                        util >= 0.82f -> DeviceFitStatus.TIGHT
+                        util >= 0.90f -> DeviceFitStatus.TIGHT
                         else -> DeviceFitStatus.COMFORTABLE
                     }
                     val detail = when (fitStatus) {
@@ -356,9 +367,14 @@ object ClusterResourceAnalyzer {
         }
 
         val allocatableLayers = plan?.totalAllocatableLayers ?: 0
-        val anyThermallyThrottled = activeNodes.any {
-            val th = it.telemetry?.thermalStatus ?: it.capability.thermalStatus
-            th == ThermalLevel.MODERATE || th == ThermalLevel.SEVERE || th == ThermalLevel.CRITICAL
+        val anyThermallyThrottled = activeNodes.any { node ->
+            val tel = node.telemetry
+            val th = tel?.thermalStatus ?: node.capability.thermalStatus
+            val rawTemp = tel?.batteryTempCelsius ?: node.capability.batteryTempCelsius
+            val isCharging = tel?.isCharging ?: node.capability.isCharging
+            val effectiveTempC = if (isCharging) rawTemp - 2.5f else rawTemp
+            effectiveTempC >= 43.0f ||
+                ((th == ThermalLevel.SEVERE || th == ThermalLevel.CRITICAL) && effectiveTempC >= 42.5f)
         }
         val anyTight = previews.any { it.fitStatus == DeviceFitStatus.TIGHT }
 
@@ -386,7 +402,7 @@ object ClusterResourceAnalyzer {
                 }
                 if (anyTight) {
                     val tightNames = previews.filter { it.fitStatus == DeviceFitStatus.TIGHT }.joinToString(", ") { it.deviceName }
-                    reasons += "tight RAM (>82% of safe cap) on $tightNames"
+                    reasons += "tight RAM (>90% of safe cap) on $tightNames"
                 }
                 if (anyThermallyThrottled) {
                     reasons += "thermal throttling detected"

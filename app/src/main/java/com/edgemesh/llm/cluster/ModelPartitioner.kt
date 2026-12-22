@@ -160,6 +160,13 @@ class ModelPartitioner(private val context: Context) {
         return res
     }
 
+    fun clearStalePrimaryShards(keepFileName: String? = null) {
+        runCatching {
+            shardsDir.listFiles { f -> f.isFile && f.name.endsWith(".shard") && f.name != keepFileName }
+                ?.forEach { runCatching { it.delete() } }
+        }
+    }
+
     suspend fun attachShardChecksums(
         modelFile: File,
         assignments: List<ShardAssignment>

@@ -170,6 +170,14 @@ class ClusterManager(
     suspend fun distributeAndInitializeCluster(isFailover: Boolean = false): Boolean =
         primaryCoordinator.distributeAndInitializeCluster(isFailover = isFailover)
 
+    fun cancelDistribution() {
+        primaryCoordinator.cancelDistribution()
+    }
+
+    fun dismissAlert(alertId: String) {
+        primaryCoordinator.dismissAlert(alertId)
+    }
+
     suspend fun switchModelLive(model: GgufModelMetadata): Boolean =
         primaryCoordinator.switchModelLive(model)
 

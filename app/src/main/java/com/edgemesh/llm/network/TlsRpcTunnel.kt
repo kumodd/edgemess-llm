@@ -111,6 +111,10 @@ object TlsRpcTunnel {
                 remoteSock.tcpNoDelay = true
                 remoteSock.keepAlive = true
                 remoteSock.trafficClass = 0x10
+                runCatching {
+                    remoteSock.sendBufferSize = 1024 * 1024
+                    remoteSock.receiveBufferSize = 1024 * 1024
+                }
                 remoteSock.soTimeout = 8000
                 remoteSock.startHandshake()
                 remoteSock.soTimeout = 0
@@ -118,6 +122,10 @@ object TlsRpcTunnel {
                 val target = Socket()
                 target.tcpNoDelay = true
                 target.keepAlive = true
+                runCatching {
+                    target.sendBufferSize = 1024 * 1024
+                    target.receiveBufferSize = 1024 * 1024
+                }
                 target.connect(InetSocketAddress("127.0.0.1", localRpcPort), 4000)
                 localSock = target
                 activeSockets.add(target)
@@ -204,6 +212,10 @@ object TlsRpcTunnel {
                 if (serverSocket.isClosed) return
                 localSock.tcpNoDelay = true
                 localSock.keepAlive = true
+                runCatching {
+                    localSock.sendBufferSize = 1024 * 1024
+                    localSock.receiveBufferSize = 1024 * 1024
+                }
                 val tls = tlsIdentity.createClientSocket(
                     host = workerHost,
                     port = workerRpcTlsPort,
@@ -213,6 +225,10 @@ object TlsRpcTunnel {
                 tls.tcpNoDelay = true
                 tls.keepAlive = true
                 tls.trafficClass = 0x10
+                runCatching {
+                    tls.sendBufferSize = 1024 * 1024
+                    tls.receiveBufferSize = 1024 * 1024
+                }
                 tls.soTimeout = 0
                 remoteSock = tls
                 activeSockets.add(tls)
@@ -252,14 +268,25 @@ object TlsRpcTunnel {
         lastActivityAtMs: AtomicLong? = null
     ) {
         val buf = ByteArray(PIPE_BUFFER_BYTES)
+        var bytesSinceFlush = 0
+        val flushThresholdBytes = 512 * 1024
         try {
             while (true) {
                 val read = inp.read(buf)
                 if (read <= 0) break
                 out.write(buf, 0, read)
-                out.flush()
+                bytesSinceFlush += read
+                // Flush immediately for interactive frames (no buffered bytes waiting),
+                // or every 512 KB during bulk weight streaming to avoid small TLS record fragmentation.
+                if (bytesSinceFlush >= flushThresholdBytes || runCatching { inp.available() }.getOrDefault(0) == 0) {
+                    out.flush()
+                    bytesSinceFlush = 0
+                }
                 counter?.addAndGet(read.toLong())
                 lastActivityAtMs?.set(System.currentTimeMillis())
+            }
+            if (bytesSinceFlush > 0) {
+                out.flush()
             }
         } catch (_: Exception) {
             // EOF / socket closed

@@ -260,7 +260,7 @@ class EphemeralTlsIdentity(
 
             val now = System.currentTimeMillis()
             val notBefore = Date(now - 60_000L)
-            val notAfter = Date(now + 30L * 24L * 60L * 60L * 1000L)
+            val notAfter = Date(now + 365L * 24L * 60L * 60L * 1000L)
             val serial = BigInteger(128, SecureRandom()).abs().add(BigInteger.ONE)
             val subject = X500Name("CN=EdgeMesh-$nodeId,O=EdgeMeshLocalCluster")
 

@@ -99,8 +99,14 @@ object ShardPlanner {
         } else {
             PRIMARY_EMBED_HEAD_OVERHEAD_BYTES
         }
-        val perLayerWeightBytes =
+        val hasExactParsedLayers = model.embeddingAndHeadBytes > 0L &&
+            model.layerRanges.size == totalLayers &&
+            model.layerRanges.all { it.byteSize > 0L }
+        val perLayerWeightBytes = if (hasExactParsedLayers) {
+            (model.layerRanges.sumOf { it.byteSize } / totalLayers).coerceAtLeast(1L)
+        } else {
             ((totalModelWeights - primaryEmbedAndHead).coerceAtLeast(totalModelWeights / 2)) / totalLayers
+        }
 
         // Per-node policy ceiling adapts smoothly with cluster size while respecting physical free RAM
         val policyCap = when {
@@ -115,22 +121,7 @@ object ShardPlanner {
         }
 
         var effectiveContext = requestedContextTokens.coerceIn(512, model.contextLength.coerceAtLeast(512))
-        val headDim = if (model.headDim > 0) model.headDim else (model.embeddingLength / model.headCount.coerceAtLeast(1)).coerceIn(64, 512)
-        val kvHeads = model.headCountKv.coerceAtLeast(1)
-        fun kvBytesPerLayer(ctx: Int): Long {
-            val effectiveWindow = if (model.slidingWindowSize > 0) {
-                val swa = min(ctx, model.slidingWindowSize)
-                if (model.architecture.contains("gemma", ignoreCase = true)) {
-                    (0.8 * swa + 0.2 * ctx).toLong()
-                } else {
-                    swa.toLong()
-                }
-            } else {
-                ctx.toLong()
-            }
-            // Q8_0 K+V (~1.0625 B/elem * 2)
-            return ((effectiveWindow * kvHeads.toLong() * headDim.toLong() * 17L) / 8L).coerceAtLeast(ctx.toLong() * 512L)
-        }
+        fun kvBytesPerLayer(ctx: Int): Long = computeKvBytesPerLayer(model, ctx)
 
         fun safeRamBudgetForNode(cap: DeviceCapability, enforcePolicyCap: Boolean): Long {
             val physicalSafeCap = safePhysicalRamBudgetBytes(cap.role, cap.availableRamBytes)
@@ -171,7 +162,14 @@ object ShardPlanner {
         }
 
         val totalFeasibleCapacity = maxCaps.sum()
-        val feasible = maxCaps.all { it >= 1 } && totalFeasibleCapacity >= totalLayers
+        val canOffloadAllLayersFromPrimary =
+            activeNodes.size >= 2 &&
+                activeNodes[0].role == DeviceRole.PRIMARY &&
+                maxCaps[0] == 0 &&
+                safeRamBudgetForNode(activeNodes[0], enforcePolicyCap = false) >= primaryFixedOverhead &&
+                maxCaps.drop(1).all { it >= 1 } &&
+                maxCaps.drop(1).sum() >= totalLayers
+        val feasible = canOffloadAllLayersFromPrimary || (maxCaps.all { it >= 1 } && totalFeasibleCapacity >= totalLayers)
 
         // Compute execution-speed weights (layers/sec) so faster phones get proportionally more layers
         // and every phone finishes its forward pass in balanced wall-clock time!
@@ -188,33 +186,74 @@ object ShardPlanner {
             if (node.role == DeviceRole.PRIMARY && activeNodes.size > 1) baseRate * 0.88 else baseRate
         }
 
-        // Water-filling proportional allocation strictly respecting maxCaps[idx] when feasible
-        val layerCounts = allocateLayersWaterFilling(
-            totalLayers = totalLayers,
-            weights = speedWeights,
-            maxCaps = maxCaps,
-            enforceCap = feasible,
-            ramTieBreaker = activeNodes.map { it.availableRamBytes }
-        )
+        // Keep Primary at 0 repeating layers whenever workers have capacity and Primary cannot fit +1 layer
+        // (both for feasible 0-layer offload and infeasible previews so we don't dump layers onto an over-cap Primary).
+        val zeroLayerPrimary =
+            canOffloadAllLayersFromPrimary ||
+                (!feasible &&
+                    activeNodes.size >= 2 &&
+                    activeNodes[0].role == DeviceRole.PRIMARY &&
+                    maxCaps[0] == 0 &&
+                    maxCaps.drop(1).sum() > 0)
 
-        // Map layer slices onto contiguous GGUF byte ranges
+        // Water-filling proportional allocation strictly respecting maxCaps[idx] when feasible
+        val layerCounts = if (zeroLayerPrimary) {
+            val workerCaps = maxCaps.drop(1)
+            val enforceWorkerCap = canOffloadAllLayersFromPrimary || workerCaps.sum() >= totalLayers
+            val workerCounts = allocateLayersWaterFilling(
+                totalLayers = totalLayers,
+                weights = speedWeights.drop(1),
+                maxCaps = workerCaps,
+                enforceCap = enforceWorkerCap,
+                ramTieBreaker = activeNodes.drop(1).map { it.availableRamBytes }
+            )
+            IntArray(activeNodes.size) { idx -> if (idx == 0) 0 else workerCounts[idx - 1] }
+        } else {
+            allocateLayersWaterFilling(
+                totalLayers = totalLayers,
+                weights = speedWeights,
+                maxCaps = maxCaps,
+                enforceCap = feasible,
+                ramTieBreaker = activeNodes.map { it.availableRamBytes }
+            )
+        }
+
+        // Map layer slices onto contiguous GGUF byte ranges (using exact per-layer GGUF sizes when available)
         val assignments = mutableListOf<ShardAssignment>()
         var cursorLayer = 0
-        val perLayerTotalBytes = perLayerWeightBytes + kvBytesPerLayer(effectiveContext)
+        val kvPerLayer = kvBytesPerLayer(effectiveContext)
         for (idx in activeNodes.indices) {
             val node = activeNodes[idx]
-            val count = layerCounts[idx].coerceAtLeast(1)
-            val startLayer = cursorLayer
-            val endLayer = (cursorLayer + count - 1).coerceAtMost(totalLayers - 1)
-            cursorLayer = endLayer + 1
-
-            val (fileStart, fileEnd) = resolveByteRange(model, startLayer, endLayer)
             val fixedOverhead = if (node.role == DeviceRole.PRIMARY) {
                 primaryFixedOverhead
             } else {
                 WORKER_RUNTIME_OVERHEAD_BYTES
             }
-            val estimatedRam = fixedOverhead + count.toLong() * perLayerTotalBytes
+            val count = if (zeroLayerPrimary && idx == 0) 0 else layerCounts[idx].coerceAtLeast(1)
+            if (count == 0) {
+                assignments += ShardAssignment(
+                    nodeId = node.nodeId,
+                    nodeName = node.deviceName,
+                    role = node.role,
+                    startLayer = 0,
+                    endLayer = -1,
+                    totalModelLayers = totalLayers,
+                    fileStartOffset = 0L,
+                    fileEndOffset = 0L,
+                    transferBytes = 0L,
+                    estimatedRamBytes = fixedOverhead,
+                    includesEmbeddingAndHead = true,
+                    maxContextTokens = effectiveContext
+                )
+                continue
+            }
+            val startLayer = cursorLayer
+            val endLayer = (cursorLayer + count - 1).coerceAtMost(totalLayers - 1)
+            cursorLayer = endLayer + 1
+
+            val (fileStart, fileEnd) = resolveByteRange(model, startLayer, endLayer)
+            val layerWeightSum = sumLayerWeights(model, startLayer, endLayer, perLayerWeightBytes)
+            val estimatedRam = fixedOverhead + layerWeightSum + count.toLong() * kvPerLayer
 
             assignments += ShardAssignment(
                 nodeId = node.nodeId,
@@ -364,54 +403,155 @@ object ShardPlanner {
     }
 
     /**
-     * Shifts [layersToOffload] layers away from an overheating node to its best adjacent neighbor
-     * in the `1..N` pipeline ring while keeping every shard strictly contiguous.
+     * Shifts up to [layersToOffload] layers away from an overheating node to a safe adjacent neighbor
+     * in the `1..N` pipeline ring while keeping every shard strictly contiguous and respecting
+     * safe per-device RAM + KV-cache limits when [nodeCapabilities] are provided.
      */
     fun planThermalLayerShift(
         currentAssignments: List<ShardAssignment>,
         overheatingNodeId: String,
         model: GgufModelMetadata,
-        layersToOffload: Int = 2
+        layersToOffload: Int = 2,
+        nodeCapabilities: List<DeviceCapability> = emptyList()
     ): List<ShardAssignment> {
         if (currentAssignments.size < 2) return currentAssignments
         val hotIdx = currentAssignments.indexOfFirst { it.nodeId == overheatingNodeId }
         if (hotIdx < 0) return currentAssignments
 
-        val counts = currentAssignments.map { it.layerCount }.toMutableList()
-        val shift = min(layersToOffload, (counts[hotIdx] - 2).coerceAtLeast(0))
-        if (shift <= 0) return currentAssignments
+        val baseCounts = currentAssignments.map { it.layerCount }
+        val maxShift = min(layersToOffload, (baseCounts[hotIdx] - 2).coerceAtLeast(0))
+        if (maxShift <= 0) return currentAssignments
 
-        // Choose adjacent neighbor with lower current layer load so contiguous L_start..L_end order is preserved
+        val totalLayers = model.layerCount.coerceAtLeast(1)
+        val totalModelWeights = model.estimatedTotalWeightsBytes
+        val primaryEmbedAndHead = if (model.embeddingAndHeadBytes > 0L) {
+            model.embeddingAndHeadBytes.coerceAtMost(totalModelWeights / 2)
+        } else {
+            PRIMARY_EMBED_HEAD_OVERHEAD_BYTES.coerceAtMost(totalModelWeights / 2)
+        }
+        val primaryFixedOverhead = if (model.embeddingAndHeadBytes > 0L) {
+            primaryEmbedAndHead + 200_000_000L
+        } else {
+            PRIMARY_EMBED_HEAD_OVERHEAD_BYTES
+        }
+        val perLayerFallback =
+            ((totalModelWeights - primaryEmbedAndHead).coerceAtLeast(totalModelWeights / 2)) / totalLayers
+        val capById = nodeCapabilities.associateBy { it.nodeId }
+
+        fun buildCandidate(receiverIdx: Int, shift: Int): List<ShardAssignment> {
+            val counts = baseCounts.toMutableList()
+            counts[hotIdx] -= shift
+            counts[receiverIdx] += shift
+            var cursor = 0
+            return currentAssignments.mapIndexed { idx, old ->
+                val count = counts[idx]
+                val fixed = if (old.includesEmbeddingAndHead) primaryFixedOverhead else WORKER_RUNTIME_OVERHEAD_BYTES
+                if (count <= 0) {
+                    old.copy(
+                        startLayer = 0,
+                        endLayer = -1,
+                        fileStartOffset = 0L,
+                        fileEndOffset = 0L,
+                        transferBytes = 0L,
+                        estimatedRamBytes = fixed
+                    )
+                } else {
+                    val start = cursor
+                    val end = (cursor + count - 1).coerceAtMost(totalLayers - 1)
+                    cursor = end + 1
+                    val (fs, fe) = resolveByteRange(model, start, end)
+                    val kvPerLayer = computeKvBytesPerLayer(model, old.maxContextTokens.coerceAtLeast(512))
+                    val weightSum = sumLayerWeights(model, start, end, perLayerFallback)
+                    old.copy(
+                        startLayer = start,
+                        endLayer = end,
+                        fileStartOffset = fs,
+                        fileEndOffset = fe,
+                        transferBytes = (fe - fs).coerceAtLeast(0L),
+                        estimatedRamBytes = fixed + weightSum + count.toLong() * kvPerLayer
+                    )
+                }
+            }
+        }
+
         val leftIdx = (hotIdx - 1).takeIf { it >= 0 }
         val rightIdx = (hotIdx + 1).takeIf { it <= currentAssignments.lastIndex }
-        val receiverIdx = when {
-            leftIdx != null && rightIdx != null ->
-                if (counts[rightIdx] <= counts[leftIdx]) rightIdx else leftIdx
-            rightIdx != null -> rightIdx
-            leftIdx != null -> leftIdx
-            else -> return currentAssignments
-        }
+        val neighborOrder = listOfNotNull(leftIdx, rightIdx)
+            .sortedBy { baseCounts[it] }
 
-        counts[hotIdx] -= shift
-        counts[receiverIdx] += shift
-
-        val perLayerBytes = model.estimatedTotalWeightsBytes / model.layerCount.coerceAtLeast(1)
-        var cursor = 0
-        return currentAssignments.mapIndexed { idx, old ->
-            val start = cursor
-            val end = (cursor + counts[idx] - 1).coerceAtMost(model.layerCount - 1)
-            cursor = end + 1
-            val (fs, fe) = resolveByteRange(model, start, end)
-            val fixed = if (old.includesEmbeddingAndHead) PRIMARY_EMBED_HEAD_OVERHEAD_BYTES else WORKER_RUNTIME_OVERHEAD_BYTES
-            old.copy(
-                startLayer = start,
-                endLayer = end,
-                fileStartOffset = fs,
-                fileEndOffset = fe,
-                transferBytes = (fe - fs).coerceAtLeast(0L),
-                estimatedRamBytes = fixed + counts[idx] * perLayerBytes
-            )
+        for (candidateShift in maxShift downTo 1) {
+            for (receiverIdx in neighborOrder) {
+                val candidate = buildCandidate(receiverIdx, candidateShift)
+                if (capById.isEmpty()) {
+                    return candidate
+                }
+                val recvAssign = candidate[receiverIdx]
+                val recvCap = capById[recvAssign.nodeId] ?: return candidate
+                val safeBudget = safePhysicalRamBudgetBytes(recvCap.role, recvCap.availableRamBytes)
+                if (recvAssign.estimatedRamBytes <= safeBudget) {
+                    return candidate
+                }
+            }
         }
+        return currentAssignments
+    }
+
+    private fun computeKvBytesPerLayer(model: GgufModelMetadata, ctx: Int): Long {
+        val headDim = if (model.headDim > 0) model.headDim else (model.embeddingLength / model.headCount.coerceAtLeast(1)).coerceIn(64, 512)
+        val kvHeads = model.headCountKv.coerceAtLeast(1)
+        val effectiveWindow = if (model.slidingWindowSize > 0) {
+            val swa = min(ctx, model.slidingWindowSize)
+            if (model.architecture.contains("gemma", ignoreCase = true)) {
+                (0.8 * swa + 0.2 * ctx).toLong()
+            } else {
+                swa.toLong()
+            }
+        } else {
+            ctx.toLong()
+        }
+        // Q8_0 K+V (~1.0625 B/elem * 2)
+        return ((effectiveWindow * kvHeads.toLong() * headDim.toLong() * 17L) / 8L).coerceAtLeast(ctx.toLong() * 512L)
+    }
+
+    private fun sumLayerWeights(
+        model: GgufModelMetadata,
+        startLayer: Int,
+        endLayer: Int,
+        fallbackPerLayerBytes: Long
+    ): Long {
+        val totalLayers = model.layerCount.coerceAtLeast(1)
+        if (endLayer < startLayer) return 0L
+        if (model.layerRanges.size == totalLayers && model.layerRanges.all { it.byteSize > 0L }) {
+            val byIndex = model.layerRanges.associateBy { it.layerIndex }
+            var sum = 0L
+            var allFound = true
+            for (l in startLayer..endLayer) {
+                val spec = byIndex[l]
+                if (spec == null) {
+                    allFound = false
+                    break
+                }
+                sum += spec.byteSize
+            }
+            if (allFound) {
+                // If synthetic layerRanges span the entire file (including embeddings/head), scale out the
+                // embedding+head portion so Primary does not double-count it.
+                val totalWeights = model.estimatedTotalWeightsBytes
+                val embedHead = if (model.embeddingAndHeadBytes > 0L) {
+                    model.embeddingAndHeadBytes.coerceAtMost(totalWeights / 2)
+                } else {
+                    PRIMARY_EMBED_HEAD_OVERHEAD_BYTES.coerceAtMost(totalWeights / 2)
+                }
+                val expectedLayersTotal = (totalWeights - embedHead).coerceAtLeast(totalWeights / 2)
+                val allRangesSum = model.layerRanges.sumOf { it.byteSize }
+                return if (allRangesSum > expectedLayersTotal + (embedHead / 4L) && allRangesSum > 0L) {
+                    (sum.toDouble() * (expectedLayersTotal.toDouble() / allRangesSum.toDouble())).toLong()
+                } else {
+                    sum
+                }
+            }
+        }
+        return (endLayer - startLayer + 1).toLong() * fallbackPerLayerBytes
     }
 
     private fun resolveByteRange(

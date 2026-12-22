@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -91,7 +92,9 @@ fun WorkerModeScreen(
     onConnectManual: (host: String, pin: String, clusterId: String, port: Int) -> Unit,
     onConnectWifiDirectPeer: (String) -> Unit,
     onDisconnect: () -> Unit,
-    onToggleTheme: () -> Unit = {}
+    onToggleTheme: () -> Unit = {},
+    isBatteryOptimizationExempt: Boolean = true,
+    onRequestBatteryOptimizationExemption: () -> Unit = {}
 ) {
     val tokens = EdgeMeshThemeTokens.colors
     val clipboard = LocalClipboardManager.current
@@ -168,6 +171,59 @@ fun WorkerModeScreen(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            if (!isBatteryOptimizationExempt) {
+                Surface(
+                    color = tokens.thermalAmberDim,
+                    border = BorderStroke(1.dp, tokens.thermalAmber.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BatteryAlert,
+                                contentDescription = null,
+                                tint = tokens.thermalAmber,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Background Survival Disabled",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.textPrimary
+                            )
+                        }
+                        Text(
+                            text = "Android will kill Worker Mode after a few minutes unless battery optimization is set to Unrestricted for multi-day operation.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.textSecondary
+                        )
+                        Button(
+                            onClick = onRequestBatteryOptimizationExemption,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = tokens.thermalAmber,
+                                contentColor = Color(0xFF0D0D0D)
+                            ),
+                            shape = RoundedCornerShape(20.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Allow Unrestricted Background",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
             if (isPaired) {
                 // Active Supporting Node Dashboard
                 Card(
@@ -404,7 +460,11 @@ fun WorkerModeScreen(
                             ) {
                                 Icon(Icons.Rounded.Bolt, contentDescription = null, tint = tokens.meshGreen, modifier = Modifier.size(18.dp))
                                 Text(
-                                    text = "WakeLock & low-latency Wi-Fi lock active. You can lock the screen—no interaction needed.",
+                                    text = if (isBatteryOptimizationExempt) {
+                                        "Unrestricted battery + WakeLock & low-latency Wi-Fi lock active for multi-day background operation."
+                                    } else {
+                                        "WakeLock & Wi-Fi lock active. Enable Unrestricted battery above so Android doesn't kill this worker."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = tokens.textSecondary
                                 )

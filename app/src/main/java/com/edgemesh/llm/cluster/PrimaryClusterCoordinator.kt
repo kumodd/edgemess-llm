@@ -120,6 +120,7 @@ class PrimaryClusterCoordinator(
         val pendingAttachments: List<ChatAttachment> = emptyList(),
         val isProcessingAttachment: Boolean = false,
         val isSwitchingModel: Boolean = false,
+        val distributionProgress: Float = 0f,
         val downloads: Map<String, ModelDownloadProgress> = emptyMap(),
         val freeModelStorageBytes: Long = 0L,
         val statusBanner: String = "Select a role to create or join a private AI cluster"
@@ -141,7 +142,8 @@ class PrimaryClusterCoordinator(
         @Volatile var expectedPlanEpoch: Long = 0L,
         var pendingVerifyAck: CompletableDeferred<ControlMessage.ShardVerifiedAck>? = null,
         var lastPongAtMs: Long = System.currentTimeMillis(),
-        var missedHeartbeats: Int = 0
+        var missedHeartbeats: Int = 0,
+        @Volatile var consecutiveWriteFailures: Int = 0
     ) {
         suspend fun sendControl(msg: ControlMessage) {
             writeMutex.withLock {
@@ -290,7 +292,13 @@ class PrimaryClusterCoordinator(
 
     private val workerLinks = ConcurrentHashMap<String, WorkerLink>()
     private val provisioningNodes = ConcurrentHashMap.newKeySet<String>()
+    private val deferredHotAttachNodeIds = ConcurrentHashMap.newKeySet<String>()
+    private val dismissedAlertIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeThermalLevels = ConcurrentHashMap<String, AlertSeverity>()
+    private val activeLowBatteryNodes = ConcurrentHashMap.newKeySet<String>()
     private val spakeFailureMap = ConcurrentHashMap<String, Pair<Int, Long>>()
+    @Volatile
+    private var distributionCancelled: Boolean = false
     private val localTestbedWorkers = mutableListOf<WorkerNodeEngine>()
     private val lifecycleMutex = Mutex()
     private val topologySyncMutex = Mutex()
@@ -877,6 +885,9 @@ class PrimaryClusterCoordinator(
                     NodeParticipationMode.IDLE_STANDBY
                 priorNode != null && savedAssign != null ->
                     NodeParticipationMode.ACTIVE
+                // Never silently sideline the single worker when the user intentionally connects 2 phones
+                onlineNow.size == 2 && curSnap.clusterConfig.maxDevices >= 2 ->
+                    NodeParticipationMode.ACTIVE
                 curSnap.clusterConfig.autoSelectOptimalDevices ->
                     if (hello.nodeId in sizingRec.optimalNodeIds) NodeParticipationMode.ACTIVE else NodeParticipationMode.IDLE_STANDBY
                 else ->
@@ -900,7 +911,11 @@ class PrimaryClusterCoordinator(
 
             _state.update { current ->
                 val latestNodes = deviceRegistry.getNodes()
-                val activeCaps = latestNodes.filter { it.isActiveParticipant }.map { it.capability }
+                val activeCaps = latestNodes.filter { it.isActiveParticipant }.map { node ->
+                    val liveAvail = node.telemetry?.availableRamBytes?.takeIf { ram -> ram > 0L }
+                        ?: node.capability.availableRamBytes
+                    node.capability.copy(availableRamBytes = liveAvail)
+                }
                 val measuredMap = latestNodes.filter { it.measuredLayerExecMs > 0.05 }.associate { it.nodeId to it.measuredLayerExecMs }
                 val replanned = if (wasAlreadyReady && current.shardPlan != null) {
                     current.shardPlan
@@ -923,34 +938,11 @@ class PrimaryClusterCoordinator(
                     requestedContextTokens = current.settings.maxContextTokens,
                     thermalCooldownMs = thermalCooldownMs
                 )
-                val clearedAlerts = current.alerts.filterNot {
+                // Latency guidance is displayed inline in ClusterDynamicSummaryCard — do not duplicate as a heavy AlertActionBanner
+                val finalAlerts = current.alerts.filterNot {
                     it.id == "disconnect-${hello.nodeId}" || it.id == "latency-guard"
                 }
-                val finalAlerts = if (updatedRec.addingDeviceIncreasesLatency && !updatedRec.latencyWarningMessage.isNullOrBlank()) {
-                    clearedAlerts + ClusterAlert(
-                        id = "latency-guard",
-                        severity = AlertSeverity.INFO,
-                        title = if (resolvedMode == NodeParticipationMode.IDLE_STANDBY) {
-                            "${hello.deviceName} Kept in Idle Standby"
-                        } else {
-                            "Extra Hop Latency Notice"
-                        },
-                        message = updatedRec.latencyWarningMessage,
-                        affectedNodeId = hello.nodeId,
-                        actionLabel = if (resolvedMode == NodeParticipationMode.IDLE_STANDBY) {
-                            "Force Activate"
-                        } else {
-                            "Use Recommended (${updatedRec.recommendedClusterSize} Phones)"
-                        },
-                        actionType = if (resolvedMode == NodeParticipationMode.IDLE_STANDBY) {
-                            AlertActionType.ACTIVATE_IDLE_NODE
-                        } else {
-                            AlertActionType.APPLY_RECOMMENDED_CLUSTER
-                        }
-                    )
-                } else {
-                    clearedAlerts
-                }
+                dismissedAlertIds.remove("disconnect-${hello.nodeId}")
 
                 val connectedNow = latestNodes.count { it.isOnline }
                 val activeNow = latestNodes.count { it.isActiveParticipant }
@@ -1010,8 +1002,15 @@ class PrimaryClusterCoordinator(
                         val rtt = (System.currentTimeMillis() - msg.echoSentAtMs).toDouble().coerceAtLeast(0.1)
                         link.lastPongAtMs = System.currentTimeMillis()
                         link.missedHeartbeats = 0
+                        link.consecutiveWriteFailures = 0
                         val enriched = msg.telemetry.copy(rttLatencyMs = rtt)
                         updateWorkerTelemetry(hello.nodeId, enriched)
+                    }
+                    is ControlMessage.ClusterNotice -> {
+                        if (msg.code == "MEMORY_PRESSURE") {
+                            android.util.Log.w("EdgeMeshCluster", "Worker memory pressure notice (${hello.nodeId}): ${msg.detail}")
+                            onCriticalMemoryPressure()
+                        }
                     }
                     else -> Unit
                 }
@@ -1137,7 +1136,32 @@ class PrimaryClusterCoordinator(
         if (nodeEntry?.participationMode == NodeParticipationMode.IDLE_STANDBY) return@withLock
 
         if (hasActiveLlamaBackbone) {
-            // Real ggml-rpc mode: rebalance across active nodes including the newly joined worker
+            // Never tear down a working distributed model & wipe an active conversation automatically.
+            if (conversationTokens.isNotEmpty()) {
+                deferredHotAttachNodeIds.add(workerNodeId)
+                val alertId = "hot-attach-ready-$workerNodeId"
+                if (alertId !in dismissedAlertIds) {
+                    val notice = ClusterAlert(
+                        id = alertId,
+                        severity = AlertSeverity.INFO,
+                        title = "${link.deviceName} Ready — Rebalance",
+                        message = "Connected without interrupting your active chat. Rebalance when ready (resets KV cache).",
+                        affectedNodeId = workerNodeId,
+                        actionLabel = "Rebalance",
+                        actionType = AlertActionType.APPLY_RECOMMENDED_CLUSTER
+                    )
+                    _state.update { s ->
+                        s.copy(
+                            pendingReconfigurationNeeded = true,
+                            alerts = s.alerts.filterNot { it.id == alertId } + notice,
+                            statusBanner = "${link.deviceName} connected — tap Rebalance to include it"
+                        )
+                    }
+                } else {
+                    _state.update { it.copy(pendingReconfigurationNeeded = true) }
+                }
+                return@withLock
+            }
             savedTopologyAssignments = emptyList()
             distributeAndInitializeClusterLocked(isFailover = false, overrideAssignments = null)
             return@withLock
@@ -1282,6 +1306,10 @@ class PrimaryClusterCoordinator(
         overrideAssignments: List<ShardAssignment>?
     ): Boolean {
         try {
+        distributionCancelled = false
+        deferredHotAttachNodeIds.clear()
+        val distAlertIds = setOf("oom-preflight", "dist-load-failed", "dist-error")
+        distAlertIds.forEach { dismissedAlertIds.remove(it) }
         val current = _state.value
         val model = current.selectedModel ?: return false
         val identity = tlsIdentity ?: return false
@@ -1293,7 +1321,10 @@ class PrimaryClusterCoordinator(
         if (allOnlineNodes.isEmpty()) return false
 
         // When autoSelectOptimalDevices is active during fresh setup/failover, align ACTIVE vs IDLE_STANDBY with advisor
-        if (overrideAssignments == null && current.clusterConfig.autoSelectOptimalDevices) {
+        // (never silently sideline the single worker in a user-initiated 2-phone setup).
+        if (overrideAssignments == null && current.clusterConfig.autoSelectOptimalDevices &&
+            !(allOnlineNodes.size == 2 && current.clusterConfig.maxDevices >= 2)
+        ) {
             val rec = ClusterBenchmarkAdvisor.evaluateCluster(
                 onlineNodes = allOnlineNodes,
                 model = model,
@@ -1325,6 +1356,30 @@ class PrimaryClusterCoordinator(
                 (it.isActiveParticipant && workerLinks.containsKey(it.nodeId))
         }.ifEmpty { listOf(allOnlineNodes.first()) }
 
+        // Track worker shard RAM already allocated by the outgoing model so we don't double-count it
+        val hadLoadedModel = hasActiveLlamaBackbone || primaryNativeHandle > 0L
+        val workerReclaimableById = if (hadLoadedModel) {
+            healthyNodes.filter { it.role == DeviceRole.WORKER }.associate { n ->
+                val used = n.telemetry?.usedShardRamBytes ?: 0L
+                n.nodeId to (used - 180_000_000L).coerceAtLeast(0L)
+            }
+        } else emptyMap()
+
+        // Unload previous model & tear down old RPC proxies BEFORE sampling live RAM & running pre-flight!
+        if (hadLoadedModel) {
+            NativeInferenceBridge.unloadRealLlamaModel()
+            hasActiveLlamaBackbone = false
+            for (link in workerLinks.values) {
+                runCatching { link.rpcProxy?.close() }
+                link.rpcProxy = null
+            }
+            val oldPrimaryHandle = primaryNativeHandle
+            primaryNativeHandle = -1L
+            if (oldPrimaryHandle > 0L) NativeInferenceBridge.unloadShard(oldPrimaryHandle)
+            delay(150L)
+        }
+        partitioner.clearStalePrimaryShards()
+
         // Refresh live available RAM per phone before computing feasibility & shard layout
         val primaryLiveRam = profiler.sampleLiveTelemetry(
             nodeId = primaryNodeId,
@@ -1336,7 +1391,9 @@ class PrimaryClusterCoordinator(
             val liveRam = if (node.role == DeviceRole.PRIMARY) {
                 primaryLiveRam
             } else {
-                node.telemetry?.availableRamBytes?.takeIf { it > 0L } ?: node.capability.availableRamBytes
+                val rawAvail = node.telemetry?.availableRamBytes?.takeIf { it > 0L } ?: node.capability.availableRamBytes
+                val reclaim = workerReclaimableById[node.nodeId] ?: 0L
+                (rawAvail + reclaim).coerceAtMost(node.capability.totalRamBytes.coerceAtLeast(rawAvail))
             }
             node.capability.copy(availableRamBytes = liveRam)
         }
@@ -1344,12 +1401,13 @@ class PrimaryClusterCoordinator(
         _state.update {
             it.copy(
                 stage = if (isFailover) ClusterStage.RECOVERING_FAILOVER else ClusterStage.DISTRIBUTING_MODEL,
+                distributionProgress = 0.02f,
                 pendingReconfigurationNeeded = false,
-                alerts = it.alerts.filterNot { a -> a.id in setOf("oom-preflight", "dist-load-failed", "dist-error") },
+                alerts = it.alerts.filterNot { a -> a.id in distAlertIds || a.id.startsWith("hot-attach-ready-") },
                 statusBanner = if (isFailover) {
                     "Re-allocating model shards across ${healthyNodes.size} active device(s)…"
                 } else {
-                    "Computing execution-balanced layer split across ${healthyNodes.size} device(s)…"
+                    "Computing layer split across ${healthyNodes.size} device(s)…"
                 }
             )
         }
@@ -1367,14 +1425,17 @@ class PrimaryClusterCoordinator(
         val realBackbonePath = partitioner.resolveRealLlamaBackbonePath(model)
         val useRealDistributedLlama = realBackbonePath != null && NativeInferenceBridge.isNativeLoaded
 
-        // Pre-flight feasibility gate: abort gracefully before touching native RAM if cluster lacks safe headroom
-        if (useRealDistributedLlama && !rawPlan.feasible) {
-            val reqBytes = rawPlan.assignments.sumOf { it.estimatedRamBytes }
+        // Pre-flight feasibility gate (validates overrideAssignments too when provided)
+        val capById = liveCaps.associateBy { it.nodeId }
+        val overrideExceedsRam = overrideAssignments != null && overrideAssignments.any { a ->
+            val cap = capById[a.nodeId] ?: return@any false
+            val safeCap = ShardPlanner.safePhysicalRamBudgetBytes(cap.role, cap.availableRamBytes)
+            a.estimatedRamBytes > safeCap
+        }
+        if (useRealDistributedLlama && (!rawPlan.feasible || overrideExceedsRam)) {
+            val reqBytes = baseAssignments.sumOf { it.estimatedRamBytes }
             val usableBytes = liveCaps.sumOf { cap ->
-                kotlin.math.min(
-                    (cap.availableRamBytes - ShardPlanner.OS_HEADROOM_RESERVE_BYTES).coerceAtLeast(0L),
-                    (cap.availableRamBytes * 0.78).toLong()
-                )
+                ShardPlanner.safePhysicalRamBudgetBytes(cap.role, cap.availableRamBytes)
             }
             val breakdown = liveCaps.joinToString(", ") {
                 "${it.deviceName}: ${ShardPlanner.formatGb(it.availableRamBytes)} free"
@@ -1394,26 +1455,15 @@ class PrimaryClusterCoordinator(
                 )
                 s.copy(
                     stage = ClusterStage.PAIRING,
+                    distributionProgress = 0f,
                     shardPlan = rawPlan,
                     nodes = deviceRegistry.getNodes(),
-                    alerts = s.alerts.filterNot { it.id in setOf("oom-preflight", "dist-load-failed", "dist-error") } + alert,
-                    statusBanner = msg
+                    alerts = s.alerts.filterNot { it.id in distAlertIds } + alert,
+                    statusBanner = "Insufficient RAM for ${model.modelName}"
                 )
             }
-            _userNotices.tryEmit(msg)
             return false
         }
-
-        // Unload previous llama.cpp instance BEFORE tearing down old RPC proxy sockets
-        NativeInferenceBridge.unloadRealLlamaModel()
-        hasActiveLlamaBackbone = false
-        for (link in workerLinks.values) {
-            runCatching { link.rpcProxy?.close() }
-            link.rpcProxy = null
-        }
-        val oldPrimaryHandle = primaryNativeHandle
-        primaryNativeHandle = -1L
-        if (oldPrimaryHandle > 0L) NativeInferenceBridge.unloadShard(oldPrimaryHandle)
 
         if (useRealDistributedLlama && realBackbonePath != null) {
             // ---- REAL DISTRIBUTED ggml-rpc + mTLS 1.3 PATH ----
@@ -1490,53 +1540,103 @@ class PrimaryClusterCoordinator(
                 }.awaitAll()
             }
 
+            var activeRpcPlan = plan
+            var activeRpcAssignments = rpcAssignments
+            var activeWorkerAssignments = workerAssignments
+            var activeRpcTriples = rpcReadyList.filterNotNull()
+
             if (workerAssignments.isNotEmpty() && rpcReadyList.any { it == null }) {
-                for (link in workerLinks.values) {
-                    runCatching { link.rpcProxy?.close() }
-                    link.rpcProxy = null
+                val readyIds = activeRpcTriples.map { it.first.nodeId }.toSet()
+                val failedAssignments = workerAssignments.filterNot { it.nodeId in readyIds }
+                for (fa in failedAssignments) {
+                    workerLinks[fa.nodeId]?.let { fl ->
+                        runCatching { fl.rpcProxy?.close() }
+                        fl.rpcProxy = null
+                        runCatching { fl.sendControl(ControlMessage.ClusterNotice("DISTRIBUTION_ABORTED", "RPC setup failed — excluded from this run")) }
+                    }
+                    updateNodeState(fa.nodeId) { it.copy(connectionState = NodeConnectionState.AUTHENTICATED, transferProgress = 0f, shardAssignment = null) }
                 }
-                val errMsg = "One or more workers failed to initialize encrypted ggml-rpc server"
-                for (link in workerLinks.values) {
-                    runCatching { link.sendControl(ControlMessage.ClusterNotice("DISTRIBUTION_ABORTED", errMsg)) }
-                }
-                deviceRegistry.updateAllNodes { node ->
-                    if (node.isOnline) node.copy(connectionState = NodeConnectionState.AUTHENTICATED, transferProgress = 0f) else node
-                }
-                _state.update {
-                    val alert = ClusterAlert(
-                        id = "dist-load-failed",
-                        severity = AlertSeverity.CRITICAL,
-                        title = "Worker RPC Setup Failed",
-                        message = errMsg
+
+                // Partial-cluster fallback when >=1 worker succeeded and surviving nodes still fit the model
+                val survivingCaps = liveCaps.filter { c -> c.role == DeviceRole.PRIMARY || c.nodeId in readyIds }
+                val fallbackPlan = if (activeRpcTriples.isNotEmpty()) {
+                    ShardPlanner.computePlan(
+                        nodes = survivingCaps,
+                        model = model,
+                        requestedContextTokens = current.settings.maxContextTokens,
+                        isFailoverMode = true,
+                        maxDevices = current.clusterConfig.maxDevices,
+                        measuredLayerExecMsByNode = measuredMap
                     )
-                    it.copy(
-                        stage = ClusterStage.PAIRING,
-                        nodes = deviceRegistry.getNodes(),
-                        alerts = it.alerts.filterNot { a -> a.id in setOf("oom-preflight", "dist-load-failed", "dist-error") } + alert,
-                        statusBanner = errMsg
-                    )
+                } else null
+
+                if (fallbackPlan != null && fallbackPlan.feasible) {
+                    activeRpcAssignments = fallbackPlan.assignments.map { a ->
+                        if (a.role == DeviceRole.WORKER) a.copy(transferBytes = 0L, expectedSha256 = "ggml-rpc") else a
+                    }
+                    activeRpcPlan = fallbackPlan.copy(assignments = activeRpcAssignments)
+                    activeWorkerAssignments = activeRpcAssignments.filter { it.role == DeviceRole.WORKER }.sortedBy { it.startLayer }
+                    val proxyByNodeId = activeRpcTriples.associateBy { it.first.nodeId }
+                    activeRpcTriples = activeWorkerAssignments.mapNotNull { wa ->
+                        val prev = proxyByNodeId[wa.nodeId] ?: return@mapNotNull null
+                        Triple(wa, prev.second, wa.layerCount.coerceAtLeast(1).toFloat())
+                    }
+                    _state.update { s ->
+                        s.copy(
+                            shardPlan = activeRpcPlan,
+                            settings = s.settings.copy(maxContextTokens = activeRpcPlan.recommendedContextTokens),
+                            statusBanner = "Continuing on ${activeRpcAssignments.size} healthy device(s)…"
+                        )
+                    }
+                } else {
+                    for (link in workerLinks.values) {
+                        runCatching { link.rpcProxy?.close() }
+                        link.rpcProxy = null
+                    }
+                    val errMsg = "One or more workers failed to initialize encrypted ggml-rpc server"
+                    for (link in workerLinks.values) {
+                        runCatching { link.sendControl(ControlMessage.ClusterNotice("DISTRIBUTION_ABORTED", errMsg)) }
+                    }
+                    deviceRegistry.updateAllNodes { node ->
+                        if (node.isOnline) node.copy(connectionState = NodeConnectionState.AUTHENTICATED, transferProgress = 0f) else node
+                    }
+                    _state.update {
+                        val alert = ClusterAlert(
+                            id = "dist-load-failed",
+                            severity = AlertSeverity.CRITICAL,
+                            title = "Worker RPC Setup Failed",
+                            message = errMsg
+                        )
+                        it.copy(
+                            stage = ClusterStage.PAIRING,
+                            distributionProgress = 0f,
+                            nodes = deviceRegistry.getNodes(),
+                            alerts = it.alerts.filterNot { a -> a.id in distAlertIds } + alert,
+                            statusBanner = "Worker RPC setup failed"
+                        )
+                    }
+                    return false
                 }
-                _userNotices.tryEmit(errMsg)
-                return false
             }
 
-            val activeRpcTriples = rpcReadyList.filterNotNull()
             val rpcEndpoints = activeRpcTriples.map { it.second }.toTypedArray()
             val tensorSplit = activeRpcTriples.map { it.third }.toFloatArray()
             val remoteLayerCount = activeRpcTriples.sumOf { it.first.layerCount }
 
-            val primaryNode = healthyNodes.firstOrNull { it.role == DeviceRole.PRIMARY }
-            val primaryAssign = rpcAssignments.firstOrNull { it.role == DeviceRole.PRIMARY }
-            val lowRamMode = if (primaryNode != null && primaryAssign != null) {
-                primaryNode.capability.availableRamBytes < (primaryAssign.estimatedRamBytes * 1.5).toLong()
+            val primaryAssign = activeRpcAssignments.firstOrNull { it.role == DeviceRole.PRIMARY }
+            val lowRamMode = if (rpcEndpoints.isNotEmpty()) {
+                false
+            } else if (primaryAssign != null) {
+                primaryLiveRam < (primaryAssign.estimatedRamBytes + 700_000_000L)
             } else {
                 true
             }
-            val effectiveCtx = plan.recommendedContextTokens.coerceIn(512, model.contextLength.coerceAtLeast(512))
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val effectiveCtx = activeRpcPlan.recommendedContextTokens.coerceIn(512, model.contextLength.coerceAtLeast(512))
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
 
             _state.update {
                 it.copy(
+                    distributionProgress = 0.05f,
                     statusBanner = "Distributing ${model.modelName} layers across ${1 + rpcEndpoints.size} device(s)…"
                 )
             }
@@ -1549,7 +1649,21 @@ class PrimaryClusterCoordinator(
                 remoteLayerCount = remoteLayerCount,
                 tensorSplit = tensorSplit,
                 useQ8KvCache = true,
-                lowRamMode = lowRamMode
+                lowRamMode = lowRamMode,
+                progressCallback = { p ->
+                    val clamped = p.coerceIn(0f, 1f)
+                    val pct = (clamped * 100).toInt()
+                    _state.update { s ->
+                        s.copy(
+                            distributionProgress = clamped,
+                            statusBanner = "Distributing ${model.modelName} ($pct%)…"
+                        )
+                    }
+                    for (assign in activeWorkerAssignments) {
+                        updateNodeState(assign.nodeId) { it.copy(transferProgress = clamped) }
+                    }
+                    !distributionCancelled
+                }
             )
             if (llamaLoaded) {
                 NativeInferenceBridge.resetRealLlamaKvCache()
@@ -1562,8 +1676,11 @@ class PrimaryClusterCoordinator(
                     runCatching { link.rpcProxy?.close() }
                     link.rpcProxy = null
                 }
-                val errMsg = loadErr.ifBlank {
-                    "Insufficient cluster RAM or connection dropped while distributing ${model.modelName}"
+                val wasCancelled = distributionCancelled
+                val errMsg = when {
+                    wasCancelled -> "Model distribution cancelled by user"
+                    loadErr.isNotBlank() -> loadErr
+                    else -> "Insufficient cluster RAM or connection dropped while distributing ${model.modelName}"
                 }
                 for (link in workerLinks.values) {
                     runCatching { link.sendControl(ControlMessage.ClusterNotice("DISTRIBUTION_ABORTED", errMsg)) }
@@ -1578,33 +1695,40 @@ class PrimaryClusterCoordinator(
                     } else node
                 }
                 _state.update { s ->
-                    val alert = ClusterAlert(
-                        id = "dist-load-failed",
-                        severity = AlertSeverity.CRITICAL,
-                        title = "Insufficient Cluster RAM / Load Failed",
-                        message = errMsg
-                    )
+                    val updatedAlerts = if (wasCancelled) {
+                        s.alerts.filterNot { it.id in distAlertIds }
+                    } else {
+                        val alert = ClusterAlert(
+                            id = "dist-load-failed",
+                            severity = AlertSeverity.CRITICAL,
+                            title = "Insufficient Cluster RAM / Load Failed",
+                            message = errMsg
+                        )
+                        s.alerts.filterNot { it.id in distAlertIds } + alert
+                    }
                     s.copy(
                         stage = ClusterStage.PAIRING,
+                        distributionProgress = 0f,
                         nodes = deviceRegistry.getNodes(),
-                        alerts = s.alerts.filterNot { it.id in setOf("oom-preflight", "dist-load-failed", "dist-error") } + alert,
-                        statusBanner = errMsg
+                        alerts = updatedAlerts,
+                        statusBanner = if (wasCancelled) "Distribution cancelled" else "Load failed for ${model.modelName}"
                     )
                 }
-                _userNotices.tryEmit(errMsg)
                 return false
             }
 
             updateNodeState(primaryNodeId) {
                 it.copy(
+                    shardAssignment = primaryAssign,
                     transferProgress = 1f,
                     shardVerifiedSha256 = true,
                     connectionState = NodeConnectionState.READY
                 )
             }
-            for (assign in workerAssignments) {
+            for (assign in activeWorkerAssignments) {
                 updateNodeState(assign.nodeId) {
                     it.copy(
+                        shardAssignment = assign,
                         transferProgress = 1f,
                         shardVerifiedSha256 = true,
                         connectionState = NodeConnectionState.READY
@@ -1612,25 +1736,27 @@ class PrimaryClusterCoordinator(
                 }
             }
 
-            if (isFailover || rpcAssignments.size >= savedTopologyAssignments.size) {
-                savedTopologyAssignments = rpcAssignments
+            if (isFailover || activeRpcAssignments.size >= savedTopologyAssignments.size) {
+                savedTopologyAssignments = activeRpcAssignments
             }
             conversationTokens.clear()
 
             _state.update { s ->
                 s.copy(
                     stage = ClusterStage.READY,
+                    distributionProgress = 1f,
+                    shardPlan = activeRpcPlan,
                     nodes = deviceRegistry.getNodes(),
                     health = s.health.copy(
-                        activeNodeCount = rpcAssignments.size,
-                        peakNodeEstimatedRamBytes = plan.peakEstimatedRamBytes,
+                        activeNodeCount = activeRpcAssignments.size,
+                        peakNodeEstimatedRamBytes = activeRpcPlan.peakEstimatedRamBytes,
                         kvCachedTokens = 0,
                         kvMaxTokens = effectiveCtx
                     ),
                     statusBanner = if (isFailover) {
-                        "Failover complete! ${rpcAssignments.size}-node distributed cluster ready"
+                        "Failover complete! ${activeRpcAssignments.size}-node distributed cluster ready"
                     } else {
-                        "Cluster ready (${rpcAssignments.size} device(s), ${model.layerCount} layers distributed via mTLS ggml-rpc)"
+                        "Cluster ready (${activeRpcAssignments.size} device(s), ${model.layerCount} layers distributed via mTLS ggml-rpc)"
                     }
                 )
             }
@@ -1781,12 +1907,12 @@ class PrimaryClusterCoordinator(
                 )
                 s.copy(
                     stage = ClusterStage.PAIRING,
+                    distributionProgress = 0f,
                     nodes = deviceRegistry.getNodes(),
                     alerts = s.alerts.filterNot { it.id in setOf("oom-preflight", "dist-load-failed", "dist-error") } + alert,
-                    statusBanner = detail
+                    statusBanner = "Model distribution failed"
                 )
             }
-            _userNotices.tryEmit(detail)
             return false
         }
     }
@@ -1886,6 +2012,8 @@ class PrimaryClusterCoordinator(
                         if (msg.isUser && msg.attachments.isNotEmpty()) {
                             val attBlocks = msg.attachments.joinToString("\n\n") { it.extractedContext }
                             contentList += "$attBlocks\n\nUser request: ${msg.text}"
+                        } else if (!msg.isUser) {
+                            contentList += msg.rawKvContent.ifBlank { msg.text }
                         } else {
                             contentList += msg.text
                         }
@@ -1985,7 +2113,13 @@ class PrimaryClusterCoordinator(
                     val nativeErr = if (llamaStats.success) "" else NativeInferenceBridge.getLastRealLlamaError()
                     val isRpcFailure = !llamaStats.success && nativeErr.contains("RPC_WORKER_FAILED", ignoreCase = true)
 
-                    val finalText = stripThinkTags(rawBuilder.toString()).trim()
+                    val rawFullText = rawBuilder.toString()
+                    val finalText = stripThinkTags(rawFullText).trim()
+                    val rawKvSnapshot = if (rawFullText != finalText && (rawFullText.length - finalText.length) <= 600) {
+                        rawFullText
+                    } else {
+                        ""
+                    }
                     val totalDecodeSec = if (firstTokenAtNs > 0L) {
                         ((System.nanoTime() - firstTokenAtNs) / 1e9).coerceAtLeast(0.01)
                     } else 0.01
@@ -2030,7 +2164,8 @@ class PrimaryClusterCoordinator(
                             ttftMs = llamaStats.ttftMs,
                             avgHopLatencyMs = 0.0,
                             participatingNodes = finalParticipatingNodes,
-                            kvCacheHitTokens = llamaStats.kvCacheHitTokens
+                            kvCacheHitTokens = llamaStats.kvCacheHitTokens,
+                            rawKvContent = rawKvSnapshot
                         )
                     }
 
@@ -2295,7 +2430,13 @@ class PrimaryClusterCoordinator(
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             while (isActive) {
-                delay(1_000L)
+                val snapState = _state.value
+                val isBusy = snapState.isGenerating || snapState.stage in setOf(
+                    ClusterStage.DISTRIBUTING_MODEL,
+                    ClusterStage.VERIFYING_SHARDS,
+                    ClusterStage.RECOVERING_FAILOVER
+                )
+                delay(if (isBusy) 1_500L else 5_000L)
                 val now = System.currentTimeMillis()
                 val seq = heartbeatSeq.getAndIncrement()
 
@@ -2311,14 +2452,14 @@ class PrimaryClusterCoordinator(
                 // 2. Ping every Worker concurrently with bounded write timeout so 1 stalled peer cannot block others
                 for ((nodeId, link) in workerLinks.entries.toList()) {
                     val elapsedSincePong = now - link.lastPongAtMs
-                    if (elapsedSincePong > 12_000L && link.missedHeartbeats >= 10) {
+                    if (elapsedSincePong > 25_000L && link.missedHeartbeats >= 5) {
                         handleWorkerDisconnected(nodeId, link, "Missed heartbeats (awaiting auto-reconnect)")
                         continue
                     }
                     launch {
                         val sentOk = try {
                             link.missedHeartbeats++
-                            withTimeoutOrNull(2500L) {
+                            withTimeoutOrNull(5_000L) {
                                 link.sendControl(
                                     ControlMessage.HeartbeatPing(
                                         sequence = seq,
@@ -2334,8 +2475,13 @@ class PrimaryClusterCoordinator(
                         } catch (_: Exception) {
                             false
                         }
-                        if (!sentOk) {
-                            handleWorkerDisconnected(nodeId, link, "Heartbeat write failed or timed out (awaiting auto-reconnect)")
+                        if (sentOk) {
+                            link.consecutiveWriteFailures = 0
+                        } else {
+                            link.consecutiveWriteFailures++
+                            if (link.consecutiveWriteFailures >= 2) {
+                                handleWorkerDisconnected(nodeId, link, "Heartbeat write failed or timed out (awaiting auto-reconnect)")
+                            }
                         }
                     }
                 }
@@ -2350,7 +2496,8 @@ class PrimaryClusterCoordinator(
                         val waitingWorkers = _state.value.nodes.filter {
                             it.role == DeviceRole.WORKER &&
                                 it.participationMode == NodeParticipationMode.ACTIVE &&
-                                it.connectionState == NodeConnectionState.AUTHENTICATED
+                                it.connectionState == NodeConnectionState.AUTHENTICATED &&
+                                it.nodeId !in deferredHotAttachNodeIds
                         }
                         for (wNode in waitingWorkers) {
                             val link = workerLinks[wNode.nodeId] ?: continue
@@ -2370,68 +2517,174 @@ class PrimaryClusterCoordinator(
         }
     }
 
+    fun dismissAlert(alertId: String) {
+        dismissedAlertIds.add(alertId)
+        _state.update { s ->
+            s.copy(alerts = s.alerts.filterNot { it.id == alertId })
+        }
+    }
+
+    fun cancelDistribution() {
+        distributionCancelled = true
+        NativeInferenceBridge.abortRealLlama()
+        _state.update { it.copy(statusBanner = "Cancelling distribution…") }
+    }
+
     private fun evaluateThermalAndBatteryHealth() {
         val nodes = _state.value.nodes.filter { it.connectionState != NodeConnectionState.DISCONNECTED }
+        val onlineIds = nodes.mapTo(HashSet()) { it.nodeId }
+        activeThermalLevels.keys.retainAll(onlineIds)
+        activeLowBatteryNodes.retainAll(onlineIds)
+
         val newAlerts = mutableListOf<ClusterAlert>()
         var requiredCooldown = 0L
+        val criticalThermalNodes = mutableListOf<Pair<ClusterNodeState, Float>>()
+        val warningThermalNodes = mutableListOf<Pair<ClusterNodeState, Float>>()
+        val lowBatteryNodes = mutableListOf<ClusterNodeState>()
 
         for (node in nodes) {
             val tel = node.telemetry ?: continue
-            // Thermal Throttling Check (system_design.md §6) — require actual elevated battery temp (>=40.5°C)
-            // so OEMs reporting anomalous HAL headroom at cool 34-37°C do not trigger false alerts.
-            val isRealSevereHeat = tel.batteryTempCelsius >= 43.0f ||
-                ((tel.thermalStatus == ThermalLevel.SEVERE || tel.thermalStatus == ThermalLevel.CRITICAL) && tel.batteryTempCelsius >= 40.5f)
-            val isRealModerateHeat = !isRealSevereHeat &&
-                (tel.batteryTempCelsius >= 40.5f || (tel.thermalStatus == ThermalLevel.MODERATE && tel.batteryTempCelsius >= 39.5f))
+            // Thermal Throttling Check with hysteresis (+2.0°C release band) and 2.5°C charging discount
+            val effectiveTempC = if (tel.isCharging) tel.batteryTempCelsius - 2.5f else tel.batteryTempCelsius
+            val prevLevel = activeThermalLevels[node.nodeId]
 
-            if (isRealSevereHeat) {
-                requiredCooldown = maxOf(requiredCooldown, 90L)
-                newAlerts += ClusterAlert(
-                    id = "thermal-${node.nodeId}",
-                    severity = AlertSeverity.CRITICAL,
-                    title = "High Temperature on ${node.deviceName}",
-                    message = "${"%.1f".format(tel.batteryTempCelsius)}°C (${tel.thermalStatus}). Inter-token cooldown active (90ms).",
-                    affectedNodeId = node.nodeId,
-                    actionLabel = if (nodes.size >= 2) "Shift 2 Layers Off" else null,
-                    actionType = if (nodes.size >= 2) AlertActionType.REBALANCE_THERMAL else AlertActionType.NONE
-                )
-            } else if (isRealModerateHeat) {
-                requiredCooldown = maxOf(requiredCooldown, 40L)
-                newAlerts += ClusterAlert(
-                    id = "thermal-${node.nodeId}",
-                    severity = AlertSeverity.WARNING,
-                    title = "Moderate Heat on ${node.deviceName}",
-                    message = "${"%.1f".format(tel.batteryTempCelsius)}°C. Light adaptive throttling engaged (40ms).",
-                    affectedNodeId = node.nodeId,
-                    actionLabel = if (nodes.size >= 2) "Rebalance" else null,
-                    actionType = if (nodes.size >= 2) AlertActionType.REBALANCE_THERMAL else AlertActionType.NONE
-                )
+            val nextLevel = when (prevLevel) {
+                AlertSeverity.CRITICAL -> when {
+                    effectiveTempC >= 43.5f -> AlertSeverity.CRITICAL
+                    effectiveTempC >= 41.0f -> AlertSeverity.WARNING
+                    else -> null
+                }
+                AlertSeverity.WARNING -> when {
+                    effectiveTempC >= 45.5f || (tel.thermalStatus == ThermalLevel.CRITICAL && effectiveTempC >= 43.0f) -> AlertSeverity.CRITICAL
+                    effectiveTempC >= 41.0f -> AlertSeverity.WARNING
+                    else -> null
+                }
+                else -> when {
+                    effectiveTempC >= 45.5f ||
+                        (tel.thermalStatus == ThermalLevel.CRITICAL && effectiveTempC >= 43.0f) ||
+                        (tel.thermalStatus == ThermalLevel.SEVERE && effectiveTempC >= 44.0f) -> AlertSeverity.CRITICAL
+                    effectiveTempC >= 43.0f ||
+                        (tel.thermalStatus == ThermalLevel.MODERATE && effectiveTempC >= 42.0f) -> AlertSeverity.WARNING
+                    else -> null
+                }
             }
 
-            // Low Battery Check (< 15% and not charging per system_design.md §6)
-            if (tel.batteryPercent < 15 && !tel.isCharging) {
-                newAlerts += ClusterAlert(
-                    id = "battery-${node.nodeId}",
-                    severity = AlertSeverity.WARNING,
-                    title = "Low Battery (${tel.batteryPercent}%) on ${node.deviceName}",
-                    message = "Plug in charger or gracefully offload ${node.shardAssignment?.layerLabel ?: "its shard"} to remaining devices.",
-                    affectedNodeId = node.nodeId,
-                    actionLabel = if (node.role == DeviceRole.WORKER && nodes.size >= 2) "Offload Node" else null,
-                    actionType = if (node.role == DeviceRole.WORKER && nodes.size >= 2) AlertActionType.OFFLOAD_LOW_BATTERY_NODE else AlertActionType.NONE
-                )
+            if (nextLevel != prevLevel) {
+                // Escalation or resolution resets dismissal so real new hazards surface
+                dismissedAlertIds.remove("thermal-${node.nodeId}")
+                dismissedAlertIds.remove("thermal-cluster")
+                if (nextLevel == null) {
+                    activeThermalLevels.remove(node.nodeId)
+                } else {
+                    activeThermalLevels[node.nodeId] = nextLevel
+                }
             }
+
+            when (nextLevel) {
+                AlertSeverity.CRITICAL -> {
+                    requiredCooldown = maxOf(requiredCooldown, 50L)
+                    criticalThermalNodes += node to tel.batteryTempCelsius
+                }
+                AlertSeverity.WARNING -> {
+                    requiredCooldown = maxOf(requiredCooldown, 15L)
+                    warningThermalNodes += node to tel.batteryTempCelsius
+                }
+                else -> Unit
+            }
+
+            // Low Battery Check with hysteresis (trigger <12% unplugged, clear >=15% or charging)
+            val wasLowBat = node.nodeId in activeLowBatteryNodes
+            val isLowBat = if (tel.isCharging) {
+                false
+            } else if (wasLowBat) {
+                tel.batteryPercent < 15
+            } else {
+                tel.batteryPercent < 12
+            }
+            if (isLowBat != wasLowBat) {
+                dismissedAlertIds.remove("battery-${node.nodeId}")
+                dismissedAlertIds.remove("battery-cluster")
+                if (isLowBat) activeLowBatteryNodes.add(node.nodeId) else activeLowBatteryNodes.remove(node.nodeId)
+            }
+            if (isLowBat) {
+                lowBatteryNodes += node
+            }
+        }
+
+        // Consolidate multi-device thermal alerts into 1 banner targeting the hottest node
+        val allHot = (criticalThermalNodes + warningThermalNodes).sortedByDescending { it.second }
+        if (allHot.size >= 2) {
+            val (hottest, hottestTemp) = allHot.first()
+            val sev = if (criticalThermalNodes.isNotEmpty()) AlertSeverity.CRITICAL else AlertSeverity.WARNING
+            val names = allHot.joinToString(", ") { "${it.first.deviceName} (${"%.0f".format(it.second)}°C)" }
+            newAlerts += ClusterAlert(
+                id = "thermal-cluster",
+                severity = sev,
+                title = "${allHot.size} Phones Running Warm",
+                message = "$names. Adaptive cooldown active (${requiredCooldown}ms).",
+                affectedNodeId = hottest.nodeId,
+                actionLabel = "Shift 2 Layers Off ${hottest.deviceName}",
+                actionType = AlertActionType.REBALANCE_THERMAL
+            )
+        } else if (allHot.size == 1) {
+            val (node, temp) = allHot.first()
+            val isCrit = criticalThermalNodes.isNotEmpty()
+            val tel = node.telemetry
+            newAlerts += ClusterAlert(
+                id = "thermal-${node.nodeId}",
+                severity = if (isCrit) AlertSeverity.CRITICAL else AlertSeverity.WARNING,
+                title = if (isCrit) "High Temperature on ${node.deviceName}" else "Moderate Heat on ${node.deviceName}",
+                message = if (isCrit) {
+                    "${"%.1f".format(temp)}°C (${tel?.thermalStatus ?: "HOT"}). Inter-token cooldown active (50ms)."
+                } else {
+                    "${"%.1f".format(temp)}°C. Light adaptive throttling engaged (15ms)."
+                },
+                affectedNodeId = node.nodeId,
+                actionLabel = if (nodes.size >= 2) (if (isCrit) "Shift 2 Layers Off" else "Rebalance") else null,
+                actionType = if (nodes.size >= 2) AlertActionType.REBALANCE_THERMAL else AlertActionType.NONE
+            )
+        }
+
+        // Consolidate multi-device low-battery alerts into 1 banner
+        if (lowBatteryNodes.size >= 2) {
+            val lowest = lowBatteryNodes.minByOrNull { it.telemetry?.batteryPercent ?: 100 }!!
+            val summary = lowBatteryNodes.joinToString(", ") { "${it.deviceName} (${it.telemetry?.batteryPercent ?: 0}%)" }
+            newAlerts += ClusterAlert(
+                id = "battery-cluster",
+                severity = AlertSeverity.WARNING,
+                title = "Low Battery on ${lowBatteryNodes.size} Phones",
+                message = "$summary. Plug in chargers or offload a worker.",
+                affectedNodeId = lowest.nodeId,
+                actionLabel = if (lowest.role == DeviceRole.WORKER && nodes.size >= 2) "Offload ${lowest.deviceName}" else null,
+                actionType = if (lowest.role == DeviceRole.WORKER && nodes.size >= 2) AlertActionType.OFFLOAD_LOW_BATTERY_NODE else AlertActionType.NONE
+            )
+        } else if (lowBatteryNodes.size == 1) {
+            val node = lowBatteryNodes.first()
+            val pct = node.telemetry?.batteryPercent ?: 0
+            newAlerts += ClusterAlert(
+                id = "battery-${node.nodeId}",
+                severity = AlertSeverity.WARNING,
+                title = "Low Battery ($pct%) on ${node.deviceName}",
+                message = "Plug in charger or offload ${node.shardAssignment?.layerLabel ?: "its shard"}.",
+                affectedNodeId = node.nodeId,
+                actionLabel = if (node.role == DeviceRole.WORKER && nodes.size >= 2) "Offload Node" else null,
+                actionType = if (node.role == DeviceRole.WORKER && nodes.size >= 2) AlertActionType.OFFLOAD_LOW_BATTERY_NODE else AlertActionType.NONE
+            )
         }
 
         thermalCooldownMs = requiredCooldown
         NativeInferenceBridge.setRealLlamaThermalCooldown(requiredCooldown)
 
         _state.update { s ->
-            // Preserve disconnect/recovery and latency-guard alerts alongside fresh thermal/battery alerts
+            // Preserve disconnect, distribution failure, and hot-attach notices until resolved/dismissed
             val persistentFaultAlerts = s.alerts.filter {
-                it.id.startsWith("disconnect-") || it.id == "latency-guard"
+                it.id.startsWith("disconnect-") ||
+                    it.id.startsWith("hot-attach-ready-") ||
+                    it.id in setOf("oom-preflight", "dist-load-failed", "dist-error")
             }
+            val merged = (persistentFaultAlerts + newAlerts).filterNot { it.id in dismissedAlertIds }
             s.copy(
-                alerts = persistentFaultAlerts + newAlerts,
+                alerts = merged,
                 health = s.health.copy(thermalCooldownMs = requiredCooldown)
             )
         }
@@ -2459,6 +2712,8 @@ class PrimaryClusterCoordinator(
         }
 
         val affectedName = link.deviceName
+        deferredHotAttachNodeIds.remove(nodeId)
+        dismissedAlertIds.remove("disconnect-$nodeId")
         deviceRegistry.markDisconnected(nodeId, missedHeartbeats = 6)
 
         if (wasIdleStandby) {
@@ -2558,12 +2813,31 @@ class PrimaryClusterCoordinator(
                     val targetId = alert.affectedNodeId ?: return@launch
                     val model = _state.value.selectedModel ?: return@launch
                     val curPlan = _state.value.shardPlan ?: return@launch
-                    val shifted = ShardPlanner.planThermalLayerShift(curPlan.assignments, targetId, model, layersToOffload = 2)
+                    val liveCaps = _state.value.nodes.filter { it.isOnline }.map { node ->
+                        val avail = node.telemetry?.availableRamBytes?.takeIf { it > 0L } ?: node.capability.availableRamBytes
+                        node.capability.copy(availableRamBytes = avail)
+                    }
+                    val shifted = ShardPlanner.planThermalLayerShift(
+                        currentAssignments = curPlan.assignments,
+                        overheatingNodeId = targetId,
+                        model = model,
+                        layersToOffload = 2,
+                        nodeCapabilities = liveCaps
+                    )
+                    if (shifted == curPlan.assignments) {
+                        _state.update { s ->
+                            s.copy(
+                                alerts = s.alerts.filterNot { it.id == alert.id },
+                                statusBanner = "Adjacent phones lack safe RAM headroom to absorb layers — cooldown remains active"
+                            )
+                        }
+                        return@launch
+                    }
                     _state.update { s ->
                         s.copy(
                             shardPlan = curPlan.copy(assignments = shifted),
                             alerts = s.alerts.filterNot { it.id == alert.id },
-                            statusBanner = "Shifted 2 transformer layers off overheating device"
+                            statusBanner = "Shifted transformer layers off overheating device"
                         )
                     }
                     distributeAndInitializeCluster(isFailover = true, overrideAssignments = shifted)
@@ -2581,7 +2855,12 @@ class PrimaryClusterCoordinator(
 
                 AlertActionType.APPLY_RECOMMENDED_CLUSTER -> {
                     _state.update { s -> s.copy(alerts = s.alerts.filterNot { it.id == alert.id }) }
-                    applyRecommendedClusterSelection()
+                    if (alert.id.startsWith("hot-attach-ready-")) {
+                        deferredHotAttachNodeIds.clear()
+                        distributeAndInitializeCluster(isFailover = false)
+                    } else {
+                        applyRecommendedClusterSelection()
+                    }
                 }
 
                 else -> Unit
@@ -2822,8 +3101,13 @@ class PrimaryClusterCoordinator(
                 s.shardPlan
             } else {
                 s.selectedModel?.takeIf { active.isNotEmpty() }?.let { m ->
+                    val liveCaps = active.map { node ->
+                        val avail = node.telemetry?.availableRamBytes?.takeIf { ram -> ram > 0L }
+                            ?: node.capability.availableRamBytes
+                        node.capability.copy(availableRamBytes = avail)
+                    }
                     ShardPlanner.computePlan(
-                        nodes = active.map { it.capability },
+                        nodes = liveCaps,
                         model = m,
                         requestedContextTokens = s.settings.maxContextTokens,
                         maxDevices = s.clusterConfig.maxDevices,
@@ -2871,6 +3155,7 @@ class PrimaryClusterCoordinator(
     fun clearConversationAndKvCache() {
         scope.launch {
             conversationTokens.clear()
+            deferredHotAttachNodeIds.clear()
             NativeInferenceBridge.resetRealLlamaKvCache()
             if (primaryNativeHandle > 0L) {
                 NativeInferenceBridge.resetKvCache(primaryNativeHandle)
@@ -2941,6 +3226,8 @@ class PrimaryClusterCoordinator(
     }
 
     fun selectModel(model: GgufModelMetadata) {
+        val staleIds = setOf("oom-preflight", "dist-load-failed", "dist-error", "latency-guard")
+        staleIds.forEach { dismissedAlertIds.remove(it) }
         _state.update { s ->
             val online = s.nodes.filter { it.isOnline }
             val rec = ClusterBenchmarkAdvisor.evaluateCluster(
@@ -2971,6 +3258,7 @@ class PrimaryClusterCoordinator(
             val compatiblePending = s.pendingAttachments.filter { it.category in model.supportedAttachments }
             s.copy(
                 selectedModel = model,
+                alerts = s.alerts.filterNot { it.id in staleIds },
                 availableModels = if (s.availableModels.any { it.filePath == model.filePath }) {
                     s.availableModels.map { if (it.filePath == model.filePath) model else it }
                 } else {

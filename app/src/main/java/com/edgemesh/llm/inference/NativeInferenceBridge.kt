@@ -59,6 +59,10 @@ object NativeInferenceBridge {
         fun onToken(piece: String, generatedCount: Int, kvUsed: Int): Boolean
     }
 
+    fun interface LlamaLoadProgressCallback {
+        fun onProgress(progress: Float): Boolean
+    }
+
     data class LlamaStreamResult(
         val success: Boolean,
         val promptTokens: Int,
@@ -392,7 +396,8 @@ object NativeInferenceBridge {
         remoteLayerCount: Int = 0,
         tensorSplit: FloatArray = floatArrayOf(),
         useQ8KvCache: Boolean = true,
-        lowRamMode: Boolean = false
+        lowRamMode: Boolean = false,
+        progressCallback: LlamaLoadProgressCallback? = null
     ): Boolean {
         if (!isNativeLoaded) return false
         return nativeLoadRealLlamaModelDistributed(
@@ -403,7 +408,8 @@ object NativeInferenceBridge {
             remoteLayerCount = remoteLayerCount,
             tensorSplit = tensorSplit,
             useQ8KvCache = useQ8KvCache,
-            lowRamMode = lowRamMode
+            lowRamMode = lowRamMode,
+            progressCallback = progressCallback
         )
     }
 
@@ -434,6 +440,10 @@ object NativeInferenceBridge {
 
     fun stopRpcWorkerServer(serverHandle: Long) {
         if (isNativeLoaded && serverHandle > 0L) nativeStopRpcWorkerServer(serverHandle)
+    }
+
+    fun updateRpcWorkerMemLimit(serverHandle: Long, memLimitBytes: Long) {
+        if (isNativeLoaded && serverHandle > 0L) nativeUpdateRpcWorkerMemLimit(serverHandle, memLimitBytes)
     }
 
     fun getProcessRssBytes(): Long {
@@ -539,7 +549,8 @@ object NativeInferenceBridge {
         remoteLayerCount: Int,
         tensorSplit: FloatArray,
         useQ8KvCache: Boolean,
-        lowRamMode: Boolean
+        lowRamMode: Boolean,
+        progressCallback: LlamaLoadProgressCallback?
     ): Boolean
     private external fun nativeGetLastRealLlamaError(): String
     private external fun nativeShrinkRealLlamaKvCache(keepRecentTokens: Int)
@@ -552,6 +563,7 @@ object NativeInferenceBridge {
         memLimitBytes: Long
     ): LongArray
     private external fun nativeStopRpcWorkerServer(serverHandle: Long)
+    private external fun nativeUpdateRpcWorkerMemLimit(serverHandle: Long, memLimitBytes: Long)
     private external fun nativeGetProcessRssBytes(): Long
     private external fun nativeUnloadRealLlamaModel()
     private external fun nativeResetRealLlamaKvCache()

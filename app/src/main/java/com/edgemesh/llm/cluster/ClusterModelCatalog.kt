@@ -697,27 +697,40 @@ object ClusterModelCatalog {
         val availClusterRam = onlineNodes.sumOf { it.availableRamBytes }
         val nodeCount = onlineNodes.size
 
+        val peakRatio = plan.assignments.maxOfOrNull { a ->
+            val node = onlineNodes.firstOrNull { it.nodeId == a.nodeId }
+            val safeCap = if (node != null) {
+                ShardPlanner.safePhysicalRamBudgetBytes(node.role, node.availableRamBytes).coerceAtLeast(1L)
+            } else 1L
+            a.estimatedRamBytes.toDouble() / safeCap.toDouble()
+        } ?: 0.0
+        val ctxReduced = plan.recommendedContextTokens < requestedContext.coerceIn(512, model.contextLength.coerceAtLeast(512))
+
         return when {
-            plan.feasible && !plan.exceedsThreeNodeTarget -> ModelClusterFit(
-                status = FitStatus.OPTIMAL,
-                badgeLabel = "Optimal • ${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node",
-                detailMessage = "Fits comfortably across $nodeCount connected phone${if (nodeCount == 1) "" else "s"}",
+            !plan.feasible -> ModelClusterFit(
+                status = FitStatus.CONSTRAINED,
+                badgeLabel = "${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node • High RAM",
+                detailMessage = "Connect ${maxOf(model.recommendedMinNodes, nodeCount + 1)}+ phones or pick a smaller model",
                 peakNodeRamBytes = plan.peakEstimatedRamBytes,
                 totalModelRamBytes = model.estimatedTotalWeightsBytes,
                 availableClusterRamBytes = availClusterRam
             )
-            nodeCount < model.recommendedMinNodes && plan.peakEstimatedRamBytes <= 3_600_000_000L -> ModelClusterFit(
+            peakRatio >= 0.90 || ctxReduced -> ModelClusterFit(
                 status = FitStatus.COMPATIBLE,
-                badgeLabel = "Runs (${model.recommendedMinNodes} phones ideal) • ${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node",
-                detailMessage = "Connect ${model.recommendedMinNodes} phones for lower per-device RAM",
+                badgeLabel = if (ctxReduced) {
+                    "Runs (${plan.recommendedContextTokens} ctx) • ${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node"
+                } else {
+                    "Tight fit • ${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node"
+                },
+                detailMessage = "Fits across $nodeCount phone${if (nodeCount == 1) "" else "s"} with limited headroom",
                 peakNodeRamBytes = plan.peakEstimatedRamBytes,
                 totalModelRamBytes = model.estimatedTotalWeightsBytes,
                 availableClusterRamBytes = availClusterRam
             )
             else -> ModelClusterFit(
-                status = FitStatus.CONSTRAINED,
-                badgeLabel = "${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node • High RAM",
-                detailMessage = "Connect ${maxOf(model.recommendedMinNodes, nodeCount + 1)}+ phones or use sparse mmap paging",
+                status = FitStatus.OPTIMAL,
+                badgeLabel = "Optimal • ${ShardPlanner.formatGb(plan.peakEstimatedRamBytes)}/node",
+                detailMessage = "Fits comfortably across $nodeCount connected phone${if (nodeCount == 1) "" else "s"}",
                 peakNodeRamBytes = plan.peakEstimatedRamBytes,
                 totalModelRamBytes = model.estimatedTotalWeightsBytes,
                 availableClusterRamBytes = availClusterRam

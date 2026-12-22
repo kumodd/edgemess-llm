@@ -10,6 +10,7 @@
 
 struct llama_model;
 struct llama_context;
+struct ggml_threadpool;
 
 namespace edgemesh {
 
@@ -32,6 +33,7 @@ struct LlamaLoadConfig {
     std::vector<float> tensorSplit;
     bool useQ8KvCache = true;
     bool lowRamMode = false;
+    std::function<bool(float)> onLoadProgress;
 };
 
 class LlamaRuntimeManager {
@@ -61,6 +63,7 @@ public:
         int32_t* outBoundPort
     );
     void stopRpcWorkerServer(int64_t serverHandle);
+    void updateRpcWorkerMemLimit(int64_t serverHandle, uint64_t memLimitBytes);
 
     static uint64_t getProcessRssBytes();
 
@@ -78,16 +81,20 @@ private:
 
     void ensureBackendInitializedLocked();
     void cleanupActiveRpcServersLocked();
+    void releaseThreadpoolsLocked();
 
     mutable std::mutex mutex_;
     bool backendInitialized_ = false;
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
+    ggml_threadpool* tpDecode_ = nullptr;
+    ggml_threadpool* tpPrefill_ = nullptr;
     std::string loadedPath_;
     std::string lastError_;
     std::vector<std::string> activeRpcEndpoints_;
     int32_t nCtx_ = 2048;
     int32_t nThreads_ = 4;
+    int32_t nThreadsBatch_ = 4;
     bool isQwen3Family_ = false;
     std::vector<int32_t> cachedTokens_;
     std::atomic<bool> abortRequested_{false};

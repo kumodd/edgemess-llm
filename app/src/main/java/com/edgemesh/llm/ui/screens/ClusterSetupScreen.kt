@@ -44,6 +44,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -67,11 +68,11 @@ import com.edgemesh.llm.model.ClusterStage
 import com.edgemesh.llm.model.GgufModelMetadata
 import com.edgemesh.llm.model.NodeParticipationMode
 import com.edgemesh.llm.network.WifiDirectClusterManager
-import com.edgemesh.llm.ui.components.AlertActionBanner
 import com.edgemesh.llm.ui.components.ClusterDynamicSummaryCard
 import com.edgemesh.llm.ui.components.ClusterFeasibilityHeroCard
 import com.edgemesh.llm.ui.components.ClusterMemoryOverviewCard
 import com.edgemesh.llm.ui.components.ClusterScalingControlsCard
+import com.edgemesh.llm.ui.components.CollapsibleAlertStrip
 import com.edgemesh.llm.ui.components.DeviceDetailsDialog
 import com.edgemesh.llm.ui.components.DiscoveredPeerItemCard
 import com.edgemesh.llm.ui.components.DownloadCustomModelDialog
@@ -110,7 +111,11 @@ fun ClusterSetupScreen(
     onApplyRecommended: () -> Unit = {},
     onSpawnDemoPhone: () -> Unit = {},
     onHandleAlertAction: (ClusterAlert) -> Unit = {},
-    onToggleTheme: () -> Unit = {}
+    onDismissAlert: (ClusterAlert) -> Unit = {},
+    onCancelDistribution: () -> Unit = {},
+    onToggleTheme: () -> Unit = {},
+    isBatteryOptimizationExempt: Boolean = true,
+    onRequestBatteryOptimizationExemption: () -> Unit = {}
 ) {
     val tokens = EdgeMeshThemeTokens.colors
     var selectedFilter by rememberSaveable { mutableStateOf("All") }
@@ -139,7 +144,8 @@ fun ClusterSetupScreen(
             nodes = state.nodes,
             model = state.selectedModel,
             requestedContextTokens = state.settings.maxContextTokens,
-            maxDevices = state.clusterConfig.maxDevices
+            maxDevices = state.clusterConfig.maxDevices,
+            modelCurrentlyLoaded = isReady
         )
     }
 
@@ -260,38 +266,62 @@ fun ClusterSetupScreen(
                                 isLimited -> Color(0xFF0D0D0D)
                                 else -> tokens.onPrimaryAction
                             }
+                            val pct = (state.distributionProgress.coerceIn(0f, 1f) * 100).toInt()
                             val btnLabel = when {
+                                isDistributing && pct > 0 -> "Distributing Model ($pct%)…"
                                 isDistributing -> "Distributing Model…"
                                 isInsufficient -> "Insufficient RAM — Adjust Plan"
                                 isLimited -> "Distribute ($activeCount Phone${if (activeCount == 1) "" else "s"} · Limited)"
                                 else -> "Start Distributed Chat ($activeCount Phone${if (activeCount == 1) "" else "s"})"
                             }
-                            Button(
-                                onClick = onDistributeAndStart,
-                                enabled = !isDistributing && state.selectedModel != null && state.nodes.isNotEmpty(),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 50.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = btnBg,
-                                    contentColor = btnFg
-                                ),
-                                shape = RoundedCornerShape(26.dp),
-                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = if (isInsufficient) Icons.Rounded.WarningAmber else Icons.Rounded.CloudDone,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = btnLabel,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Button(
+                                    onClick = onDistributeAndStart,
+                                    enabled = !isDistributing && state.selectedModel != null && state.nodes.isNotEmpty(),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 50.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = btnBg,
+                                        contentColor = btnFg
+                                    ),
+                                    shape = RoundedCornerShape(26.dp),
+                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isInsufficient) Icons.Rounded.WarningAmber else Icons.Rounded.CloudDone,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = btnLabel,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isDistributing) {
+                                    OutlinedButton(
+                                        onClick = onCancelDistribution,
+                                        modifier = Modifier.heightIn(min = 50.dp),
+                                        border = BorderStroke(0.5.dp, tokens.borderStrong),
+                                        shape = RoundedCornerShape(26.dp),
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+                                    ) {
+                                        Text(
+                                            text = "Cancel",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = tokens.textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -306,12 +336,59 @@ fun ClusterSetupScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            items(
-                items = state.alerts,
-                key = { "alert_${it.id}" },
-                contentType = { "alert_banner" }
-            ) { alert ->
-                AlertActionBanner(alert = alert, onActionClick = onHandleAlertAction)
+            if (!isBatteryOptimizationExempt) {
+                item(key = "battery_exemption_banner") {
+                    Surface(
+                        color = tokens.thermalAmberDim,
+                        border = BorderStroke(1.dp, tokens.thermalAmber.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = tokens.thermalAmber,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Allow Unrestricted Background",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = tokens.textPrimary
+                                )
+                                Text(
+                                    text = "Prevents Android from killing the cluster while idle.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.textSecondary
+                                )
+                            }
+                            TextButton(onClick = onRequestBatteryOptimizationExemption) {
+                                Text(
+                                    text = "Allow",
+                                    color = tokens.thermalAmber,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (state.alerts.isNotEmpty()) {
+                item(key = "cluster_alerts", contentType = "alert_strip") {
+                    CollapsibleAlertStrip(
+                        alerts = state.alerts,
+                        onActionClick = onHandleAlertAction,
+                        onDismiss = onDismissAlert
+                    )
+                }
             }
 
             // 1. Hero Readiness Card: Model Requirements vs Per-Device Cluster Capacity (Sufficient / Limited / Insufficient)

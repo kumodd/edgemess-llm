@@ -249,9 +249,11 @@ GgufModelInfo parseGgufFile(const std::string& path) {
                 it->second.tensorCount += 1;
             }
         } else {
-            if (entry.name.rfind("token_embd", 0) == 0 ||
-                entry.name.rfind("per_layer_token_embd", 0) == 0 ||
-                entry.name.rfind("output", 0) == 0) {
+            if (entry.name.rfind("per_layer_token_embd", 0) == 0) {
+                // LLAMA_LAZY_MODE_ON demand-maps PLE tables from flash; reserve only a 64 MB hot-row working set
+                embedAndHeadBytes += std::min<uint64_t>(entry.byteSize, 64ULL * 1024ULL * 1024ULL);
+            } else if (entry.name.rfind("token_embd", 0) == 0 ||
+                       entry.name.rfind("output", 0) == 0) {
                 embedAndHeadBytes += entry.byteSize;
             }
         }

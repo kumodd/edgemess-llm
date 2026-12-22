@@ -18,13 +18,19 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.edgemesh.llm.service.BackgroundResilienceManager
 import com.edgemesh.llm.ui.EdgeMeshRoute
 import com.edgemesh.llm.ui.EdgeMeshViewModel
 import com.edgemesh.llm.ui.screens.ClusterSetupScreen
@@ -44,11 +50,21 @@ class MainActivity : ComponentActivity() {
         val saved = app.clusterManager.readPersistedSession()
         when (saved.activeRole) {
             com.edgemesh.llm.model.DeviceRole.PRIMARY -> {
-                runCatching { com.edgemesh.llm.service.PrimaryClusterService.start(app) }
+                BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+                BackgroundResilienceManager.tryStartClusterService(
+                    context = app,
+                    role = com.edgemesh.llm.model.DeviceRole.PRIMARY,
+                    fromForegroundUi = true
+                )
                 app.clusterManager.ensurePrimarySessionHealthy()
             }
             com.edgemesh.llm.model.DeviceRole.WORKER -> {
-                runCatching { com.edgemesh.llm.service.WorkerForegroundService.start(app) }
+                BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+                BackgroundResilienceManager.tryStartClusterService(
+                    context = app,
+                    role = com.edgemesh.llm.model.DeviceRole.WORKER,
+                    fromForegroundUi = true
+                )
                 app.clusterManager.nudgeWorkerReconnect()
             }
             com.edgemesh.llm.model.DeviceRole.UNASSIGNED -> Unit
@@ -91,6 +107,22 @@ class MainActivity : ComponentActivity() {
             EdgeMeshTheme(themeMode = themeMode) {
                 val navController = rememberNavController()
                 val context = LocalContext.current
+                val lifecycleOwner = LocalLifecycleOwner.current
+                var isBatteryExempt by remember {
+                    mutableStateOf(BackgroundResilienceManager.isBatteryOptimizationExempt(context))
+                }
+                DisposableEffect(lifecycleOwner, context) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            isBatteryExempt = BackgroundResilienceManager.isBatteryOptimizationExempt(context)
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+                val requestBatteryExemption: () -> Unit = {
+                    BackgroundResilienceManager.requestBatteryOptimizationExemption(context)
+                }
 
                 // Restore directly into active Primary or Worker screen when reopened!
                 val initialDestination = remember { vm.resolveInitialRoute().route }
@@ -205,7 +237,11 @@ class MainActivity : ComponentActivity() {
                             onApplyRecommended = { vm.applyRecommendedClusterSize() },
                             onSpawnDemoPhone = { vm.spawnAdditionalTestbedPhone() },
                             onHandleAlertAction = { alert -> vm.handleAlertAction(alert) },
-                            onToggleTheme = { vm.toggleLightDark(isDark) }
+                            onDismissAlert = { alert -> vm.dismissAlert(alert.id) },
+                            onCancelDistribution = { vm.cancelDistribution() },
+                            onToggleTheme = { vm.toggleLightDark(isDark) },
+                            isBatteryOptimizationExempt = isBatteryExempt,
+                            onRequestBatteryOptimizationExemption = requestBatteryExemption
                         )
                     }
 
@@ -228,7 +264,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onConnectWifiDirectPeer = { vm.connectWifiDirectPeer(it) },
                             onDisconnect = { vm.disconnectWorkerAndReturnHome() },
-                            onToggleTheme = { vm.toggleLightDark(isDark) }
+                            onToggleTheme = { vm.toggleLightDark(isDark) },
+                            isBatteryOptimizationExempt = isBatteryExempt,
+                            onRequestBatteryOptimizationExemption = requestBatteryExemption
                         )
                     }
 
@@ -242,6 +280,7 @@ class MainActivity : ComponentActivity() {
                             onClearConversation = { vm.clearConversation() },
                             onUpdateSettings = { vm.updateSettings(it) },
                             onHandleAlertAction = { vm.handleAlertAction(it) },
+                            onDismissAlert = { vm.dismissAlert(it.id) },
                             onSimulateDisconnect = { vm.simulateWorkerDisconnect(it) },
                             onOpenClusterSetup = { vm.openSetupFromWorkspace() },
                             onSwitchModel = { vm.switchModelLive(it) },
@@ -267,7 +306,9 @@ class MainActivity : ComponentActivity() {
                             onExpandDeviceCeiling = { vm.expandConfigurableDeviceCeiling() },
                             onSetAutoSelect = { enabled -> vm.setAutoSelectOptimalDevices(enabled) },
                             onApplyRecommended = { vm.applyRecommendedClusterSize() },
-                            onSpawnDemoPhone = { vm.spawnAdditionalTestbedPhone() }
+                            onSpawnDemoPhone = { vm.spawnAdditionalTestbedPhone() },
+                            isBatteryOptimizationExempt = isBatteryExempt,
+                            onRequestBatteryOptimizationExemption = requestBatteryExemption
                         )
                     }
                 }

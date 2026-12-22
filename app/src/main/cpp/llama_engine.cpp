@@ -2,6 +2,7 @@
 
 #include <android/log.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -60,6 +61,124 @@ size_t readAvailableSystemRamBytes() {
     }
 #endif
     return 0;
+}
+
+struct CpuTopology {
+    int32_t decodeThreads = 4;
+    int32_t prefillThreads = 4;
+    std::array<bool, GGML_MAX_N_THREADS> decodeCpumask{};
+    std::array<bool, GGML_MAX_N_THREADS> prefillCpumask{};
+    bool hasAffinity = false;
+};
+
+bool readSysfsInt64(const std::string& path, int64_t& out) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return false;
+    int64_t val = 0;
+    if (!(ifs >> val)) return false;
+    out = val;
+    return true;
+}
+
+CpuTopology detectBigLittleTopology(int32_t requestedHint) {
+    CpuTopology topo;
+    const long confCpus = ::sysconf(_SC_NPROCESSORS_CONF);
+    const int maxScan = static_cast<int>(
+        std::clamp<long>(confCpus > 0 ? confCpus : 8, 1, GGML_MAX_N_THREADS)
+    );
+
+    struct CoreInfo {
+        int cpuId;
+        int64_t metric;
+        int tier;
+    };
+
+    std::vector<CoreInfo> onlineCores;
+    std::vector<CoreInfo> fallbackOnlineCores;
+    bool allHaveMetric = true;
+
+    for (int cpu = 0; cpu < maxScan; ++cpu) {
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        int64_t online = 1;
+        if (readSysfsInt64(base + "/online", online) && online == 0) {
+            continue;
+        }
+        fallbackOnlineCores.push_back({cpu, 0, 0});
+
+        int64_t freq = 0;
+        if (!readSysfsInt64(base + "/cpufreq/cpuinfo_max_freq", freq) || freq <= 0) {
+            if (!readSysfsInt64(base + "/cpu_capacity", freq) || freq <= 0) {
+                allHaveMetric = false;
+                continue;
+            }
+        }
+        onlineCores.push_back({cpu, freq, 0});
+    }
+
+    const int32_t totalOnline = static_cast<int32_t>(fallbackOnlineCores.size());
+    if (!allHaveMetric || onlineCores.empty()) {
+        topo.hasAffinity = false;
+        const int32_t upper = totalOnline > 0 ? totalOnline : 8;
+        topo.decodeThreads = std::clamp<int32_t>(requestedHint, 2, std::min<int32_t>(4, std::max<int32_t>(2, upper)));
+        topo.prefillThreads = std::clamp<int32_t>(requestedHint, 2, std::min<int32_t>(6, std::max<int32_t>(2, upper)));
+        LLOGI("CPU topology fallback: total=%d decode=%d prefill=%d affinity=0",
+              totalOnline, topo.decodeThreads, topo.prefillThreads);
+        return topo;
+    }
+
+    std::sort(onlineCores.begin(), onlineCores.end(), [](const CoreInfo& a, const CoreInfo& b) {
+        if (a.metric != b.metric) return a.metric > b.metric;
+        return a.cpuId > b.cpuId;
+    });
+
+    int currentTier = 0;
+    int64_t tierRep = onlineCores[0].metric;
+    onlineCores[0].tier = 0;
+    for (size_t i = 1; i < onlineCores.size(); ++i) {
+        // Group within 5% tolerance into the same frequency tier
+        if (onlineCores[i].metric * 100 >= tierRep * 95) {
+            onlineCores[i].tier = currentTier;
+        } else {
+            ++currentTier;
+            tierRep = onlineCores[i].metric;
+            onlineCores[i].tier = currentTier;
+        }
+    }
+    const int numTiers = currentTier + 1;
+
+    std::vector<CoreInfo> perfCores;
+    for (const auto& c : onlineCores) {
+        if (numTiers == 1 || (numTiers == 2 && c.tier == 0) || (numTiers >= 3 && c.tier < numTiers - 1)) {
+            perfCores.push_back(c);
+        }
+    }
+
+    topo.hasAffinity = true;
+    const int32_t perfCount = static_cast<int32_t>(perfCores.size());
+    topo.decodeThreads = std::clamp<int32_t>(perfCount, std::min<int32_t>(2, totalOnline), std::min<int32_t>(4, totalOnline));
+    const auto& decodeSource = (perfCount >= 2 || totalOnline < 2) ? perfCores : onlineCores;
+    for (int32_t i = 0; i < topo.decodeThreads && i < static_cast<int32_t>(decodeSource.size()); ++i) {
+        const int cpuId = decodeSource[static_cast<size_t>(i)].cpuId;
+        if (cpuId >= 0 && cpuId < GGML_MAX_N_THREADS) {
+            topo.decodeCpumask[static_cast<size_t>(cpuId)] = true;
+        }
+    }
+
+    topo.prefillThreads = std::clamp<int32_t>(
+        std::max<int32_t>(perfCount, std::min<int32_t>(4, totalOnline)),
+        std::min<int32_t>(2, totalOnline),
+        std::min<int32_t>(6, totalOnline)
+    );
+    for (int32_t i = 0; i < topo.prefillThreads && i < static_cast<int32_t>(onlineCores.size()); ++i) {
+        const int cpuId = onlineCores[static_cast<size_t>(i)].cpuId;
+        if (cpuId >= 0 && cpuId < GGML_MAX_N_THREADS) {
+            topo.prefillCpumask[static_cast<size_t>(cpuId)] = true;
+        }
+    }
+
+    LLOGI("CPU topology: total=%d tiers=%d perf=%zu decode=%d prefill=%d affinity=1",
+          totalOnline, numTiers, perfCores.size(), topo.decodeThreads, topo.prefillThreads);
+    return topo;
 }
 
 // Ensures JNI NewStringUTF never receives a trailing incomplete multi-byte UTF-8 sequence.
@@ -121,11 +240,9 @@ std::string buildChatFormattedPrompt(
         for (size_t i = startIdx; i < messages.size(); ++i) {
             const auto& role = messages[i].first;
             const auto& content = messages[i].second;
-            const bool isLastUser = (i + 1 == messages.size() && role == "user");
             if (role == "user") {
-                out += "<|im_start|>user\n" + content;
-                if (isLastUser) out += " /no_think";
-                out += "<|im_end|>\n";
+                // Keep /no_think consistent across every user turn so multi-turn KV prefixes match
+                out += "<|im_start|>user\n" + content + " /no_think<|im_end|>\n";
             } else if (role == "assistant") {
                 out += "<|im_start|>assistant\n<think>\n\n</think>\n\n" + content + "<|im_end|>\n";
             }
@@ -222,6 +339,20 @@ void LlamaRuntimeManager::cleanupActiveRpcServersLocked() {
     activeRpcEndpoints_.clear();
 }
 
+void LlamaRuntimeManager::releaseThreadpoolsLocked() {
+    if (ctx_ != nullptr) {
+        llama_detach_threadpool(ctx_);
+    }
+    if (tpPrefill_ != nullptr && tpPrefill_ != tpDecode_) {
+        ggml_threadpool_free(tpPrefill_);
+    }
+    if (tpDecode_ != nullptr) {
+        ggml_threadpool_free(tpDecode_);
+    }
+    tpDecode_ = nullptr;
+    tpPrefill_ = nullptr;
+}
+
 bool LlamaRuntimeManager::loadModel(const std::string& modelPath, int32_t nCtx, int32_t nThreads) {
     LlamaLoadConfig cfg;
     cfg.modelPath = modelPath;
@@ -232,7 +363,17 @@ bool LlamaRuntimeManager::loadModel(const std::string& modelPath, int32_t nCtx, 
 
 bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
     std::lock_guard<std::mutex> lock(mutex_);
+    struct ThreadpoolPauseGuard {
+        ggml_threadpool* decode;
+        ggml_threadpool* prefill;
+        ~ThreadpoolPauseGuard() {
+            if (decode != nullptr) ggml_threadpool_pause(decode);
+            if (prefill != nullptr && prefill != decode) ggml_threadpool_pause(prefill);
+        }
+    } pauseGuard{tpDecode_, tpPrefill_};
+
     lastError_.clear();
+    abortRequested_.store(false, std::memory_order_relaxed);
 
     if (!checkCpuCompatibility(lastError_)) {
         LLOGE("%s", lastError_.c_str());
@@ -240,8 +381,11 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
     }
 
     if (ctx_ != nullptr) {
+        releaseThreadpoolsLocked();
         llama_free(ctx_);
         ctx_ = nullptr;
+    } else {
+        releaseThreadpoolsLocked();
     }
     if (model_ != nullptr) {
         llama_model_free(model_);
@@ -254,8 +398,8 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
     ensureBackendInitializedLocked();
 
     llama_model_params mparams = llama_model_default_params();
-    // Avoid duplicating Q4_K/Q4_0 tensors into non-evictable anonymous heap when RAM is tight
-    mparams.use_extra_bufts = !config.lowRamMode;
+    // Demand-map arch-marked lazy tensors (e.g., Gemma 4 per_layer_token_embd PLE) even under LOAD_MODE_NONE
+    mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
 
     std::vector<ggml_backend_dev_t> rpcDevices;
     std::vector<float> normalizedSplits;
@@ -292,12 +436,14 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
         mparams.n_gpu_layers = config.remoteLayerCount + 1;
 
         // Keep LM output norm + projection on Primary CPU so logits (~vocab_size floats) never cross Wi-Fi
-        cpuHeadOverrides[0].pattern = "^output(\\.|_norm\\.)";
+        cpuHeadOverrides[0].pattern = "^(output|lm_head)(\\.|_norm\\.|_weight)?$";
         cpuHeadOverrides[0].buft = ggml_backend_cpu_buffer_type();
         mparams.tensor_buft_overrides = cpuHeadOverrides;
 
         // Stream remote tensors through a single staging buffer instead of mapping the entire file on Primary
         mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+        // Local layers are already anonymous RAM under LOAD_MODE_NONE, so CPU_REPACK adds zero extra RAM
+        mparams.use_extra_bufts = true;
 
         const size_t nWorkers = config.rpcEndpoints.size();
         const size_t splitBufLen = std::max<size_t>(nWorkers, llama_max_devices());
@@ -317,6 +463,7 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
     } else {
         mparams.n_gpu_layers = 0;
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+        mparams.use_extra_bufts = !config.lowRamMode;
         LLOGI("Loading local single-node model '%s' (lowRam=%d, q8Kv=%d)",
               config.modelPath.c_str(), config.lowRamMode ? 1 : 0, config.useQ8KvCache ? 1 : 0);
     }
@@ -327,6 +474,39 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
         LLOGE("%s (%zu bytes)", lastError_.c_str(), availPrimaryRam);
         cleanupActiveRpcServersLocked();
         return false;
+    }
+
+    struct ProgressCtx {
+        const LlamaLoadConfig* config;
+        std::atomic<bool>* abortFlag;
+        float lastReported = -1.0f;
+        std::string* lastError;
+    } progressCtx{&config, &abortRequested_, -1.0f, &lastError_};
+
+    if (config.onLoadProgress) {
+        mparams.progress_callback = [](float progress, void* userData) -> bool {
+            auto* p = static_cast<ProgressCtx*>(userData);
+            if (p == nullptr) return true;
+            if (p->abortFlag && p->abortFlag->load(std::memory_order_relaxed)) {
+                if (p->lastError) *p->lastError = "Model distribution cancelled by user";
+                return false;
+            }
+            if (progress >= 1.0f || p->lastReported < 0.0f || (progress - p->lastReported) >= 0.01f) {
+                p->lastReported = progress;
+                if (p->config && p->config->onLoadProgress && !p->config->onLoadProgress(progress)) {
+                    if (p->lastError) *p->lastError = "Model distribution cancelled by user";
+                    return false;
+                }
+            }
+            return true;
+        };
+        mparams.progress_callback_user_data = &progressCtx;
+    } else {
+        mparams.progress_callback = [](float, void* userData) -> bool {
+            auto* flag = static_cast<std::atomic<bool>*>(userData);
+            return !(flag && flag->load(std::memory_order_relaxed));
+        };
+        mparams.progress_callback_user_data = &abortRequested_;
     }
 
     try {
@@ -357,14 +537,16 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
     }
 
     nCtx_ = std::clamp(config.nCtx, 256, 16384);
-    nThreads_ = std::clamp(config.nThreads, 2, 8);
+    const CpuTopology topo = detectBigLittleTopology(config.nThreads);
+    nThreads_ = topo.decodeThreads;
+    nThreadsBatch_ = topo.prefillThreads;
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(nCtx_);
     cparams.n_batch = 512;
-    cparams.n_ubatch = 256;
+    cparams.n_ubatch = 512;
     cparams.n_threads = nThreads_;
-    cparams.n_threads_batch = nThreads_;
+    cparams.n_threads_batch = nThreadsBatch_;
     cparams.offload_kqv = true;
     cparams.swa_full = false;
     if (config.useQ8KvCache) {
@@ -411,13 +593,38 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
 
     loadedPath_ = config.modelPath;
 
+    struct ggml_threadpool_params tppDecode = ggml_threadpool_params_default(nThreads_);
+    tppDecode.poll = 50;
+    tppDecode.paused = true;
+    if (topo.hasAffinity) {
+        std::memcpy(tppDecode.cpumask, topo.decodeCpumask.data(), GGML_MAX_N_THREADS);
+        tppDecode.strict_cpu = true;
+    }
+    tpDecode_ = ggml_threadpool_new(&tppDecode);
+
+    struct ggml_threadpool_params tppPrefill = ggml_threadpool_params_default(nThreadsBatch_);
+    tppPrefill.poll = 50;
+    tppPrefill.paused = true;
+    if (topo.hasAffinity) {
+        std::memcpy(tppPrefill.cpumask, topo.prefillCpumask.data(), GGML_MAX_N_THREADS);
+        tppPrefill.strict_cpu = true;
+    }
+    if (ggml_threadpool_params_match(&tppDecode, &tppPrefill)) {
+        tpPrefill_ = tpDecode_;
+    } else {
+        tpPrefill_ = ggml_threadpool_new(&tppPrefill);
+    }
+    if (tpDecode_ != nullptr || tpPrefill_ != nullptr) {
+        llama_attach_threadpool(ctx_, tpDecode_, tpPrefill_);
+    }
+
     char archBuf[64] = {0};
     int32_t archLen = llama_model_meta_val_str(model_, "general.architecture", archBuf, sizeof(archBuf));
     std::string arch = (archLen > 0) ? std::string(archBuf, static_cast<size_t>(archLen)) : "";
     isQwen3Family_ = (arch == "qwen3" || arch == "qwen3moe");
 
-    LLOGI("Loaded llama.cpp model '%s' (arch=%s, isQwen3=%d, nCtx=%d, threads=%d, rpcWorkers=%zu)",
-          config.modelPath.c_str(), arch.c_str(), isQwen3Family_ ? 1 : 0, nCtx_, nThreads_,
+    LLOGI("Loaded llama.cpp model '%s' (arch=%s, isQwen3=%d, nCtx=%d, decodeThreads=%d, prefillThreads=%d, rpcWorkers=%zu)",
+          config.modelPath.c_str(), arch.c_str(), isQwen3Family_ ? 1 : 0, nCtx_, nThreads_, nThreadsBatch_,
           activeRpcEndpoints_.size());
     return true;
 }
@@ -425,8 +632,11 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
 void LlamaRuntimeManager::unloadModel() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (ctx_ != nullptr) {
+        releaseThreadpoolsLocked();
         llama_free(ctx_);
         ctx_ = nullptr;
+    } else {
+        releaseThreadpoolsLocked();
     }
     if (model_ != nullptr) {
         llama_model_free(model_);
@@ -551,6 +761,11 @@ void LlamaRuntimeManager::stopRpcWorkerServer(int64_t serverHandle) {
     LLOGI("Stopped worker RPC server handle=%lld", static_cast<long long>(serverHandle));
 }
 
+void LlamaRuntimeManager::updateRpcWorkerMemLimit(int64_t serverHandle, uint64_t memLimitBytes) {
+    if (serverHandle <= 0) return;
+    ggml_backend_rpc_update_mem_limit(serverHandle, static_cast<size_t>(memLimitBytes));
+}
+
 uint64_t LlamaRuntimeManager::getProcessRssBytes() {
     std::ifstream smaps("/proc/self/smaps_rollup");
     if (smaps.is_open()) {
@@ -590,7 +805,17 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     abortRequested_.store(false);
 
     std::lock_guard<std::mutex> lock(mutex_);
+    struct ThreadpoolPauseGuard {
+        ggml_threadpool* decode;
+        ggml_threadpool* prefill;
+        ~ThreadpoolPauseGuard() {
+            if (decode != nullptr) ggml_threadpool_pause(decode);
+            if (prefill != nullptr && prefill != decode) ggml_threadpool_pause(prefill);
+        }
+    } pauseGuard{tpDecode_, tpPrefill_};
+
     lastError_.clear();
+    abortRequested_.store(false, std::memory_order_relaxed);
     if (model_ == nullptr || ctx_ == nullptr) {
         stats.error = "Real GGUF model is not loaded in llama.cpp";
         lastError_ = stats.error;
@@ -670,7 +895,7 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     llama_batch_ext* batch = llama_batch_ext_init(ctx_);
     auto tStart = std::chrono::steady_clock::now();
 
-    const int32_t prefillBatchCap = 256;
+    const int32_t prefillBatchCap = 512;
     size_t cursor = commonPrefix;
     while (cursor < promptTokens.size()) {
         if (abortRequested_.load()) {
@@ -715,6 +940,8 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     stats.ttftMs = std::chrono::duration<double, std::milli>(tAfterPrefill - tStart).count();
 
     llama_sampler* sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    // Filter 152K-262K vocab down to top 64 candidates before running penalty hash lookups
+    llama_sampler_chain_add(sampler, llama_sampler_init_top_k(64));
     llama_sampler_chain_add(
         sampler,
         llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.08f, 0.0f, 0.0f)
@@ -734,7 +961,7 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
         if (static_cast<int32_t>(cachedTokens_.size()) >= nCtx_ - 4) break;
 
         int64_t cooldownMs = thermalCooldownMs_.load(std::memory_order_relaxed);
-        if (cooldownMs > 0) {
+        if (step > 0 && cooldownMs > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(cooldownMs));
             if (abortRequested_.load()) break;
         }

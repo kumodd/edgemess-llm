@@ -128,11 +128,11 @@ object ClusterBenchmarkAdvisor {
         // Among subsets that satisfy safe RAM (or the largest available subset if all are RAM-tight),
         // pick the SMALLEST cluster within 2.5% of the lowest predicted token latency!
         val candidatePool = if (ramFittingEvals.isNotEmpty()) {
-            // Respect minDevices = 2 when >=2 phones are connected UNLESS 2nd phone severely degrades latency (>12%) on tiny models
+            // Respect minDevices = 2 when >=2 phones are connected UNLESS 2nd phone severely degrades latency (>35%) on tiny models
             val multiPhonePool = ramFittingEvals.filter { it.nodeCount >= min(config.minDevices, maxCandidateCount) }
             val singleEval = evals.first()
             val bestTwoPlus = multiPhonePool.minByOrNull { it.totalTokenLatencyMs }
-            if (singleEval.fitsSafeRam && bestTwoPlus != null && bestTwoPlus.totalTokenLatencyMs > singleEval.totalTokenLatencyMs * 1.15) {
+            if (singleEval.fitsSafeRam && bestTwoPlus != null && bestTwoPlus.totalTokenLatencyMs > singleEval.totalTokenLatencyMs * 1.35) {
                 ramFittingEvals
             } else {
                 multiPhonePool.ifEmpty { ramFittingEvals }
@@ -159,13 +159,13 @@ object ClusterBenchmarkAdvisor {
         val optimalIds = optimalEval.nodes.map { it.nodeId }.toSet()
         val idleIds = orderedCandidates.filter { it.nodeId !in optimalIds }.map { it.nodeId }
 
-        // Check whether adding connected devices beyond optimalEval increases token generation latency
+        // Check whether adding connected devices beyond optimalEval significantly increases token generation latency (>15%)
         val fullConnectedEval = evals.last()
         val extraDevicesDegradeLatency = orderedCandidates.size > optimalEval.nodeCount &&
-            fullConnectedEval.totalTokenLatencyMs > optimalEval.totalTokenLatencyMs * 1.015
+            fullConnectedEval.totalTokenLatencyMs > optimalEval.totalTokenLatencyMs * 1.15
 
         val currentSelectionDegradesLatency = currentActiveNodes.size > optimalEval.nodeCount &&
-            currentActiveEval.totalTokenLatencyMs > optimalEval.totalTokenLatencyMs * 1.015
+            currentActiveEval.totalTokenLatencyMs > optimalEval.totalTokenLatencyMs * 1.15
 
         val addingIncreasesLatency = extraDevicesDegradeLatency || currentSelectionDegradesLatency ||
             orderedCandidates.size > config.maxDevices

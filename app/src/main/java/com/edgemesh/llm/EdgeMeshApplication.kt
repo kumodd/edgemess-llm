@@ -8,6 +8,7 @@ import com.edgemesh.llm.cluster.PrimaryClusterCoordinator
 import com.edgemesh.llm.cluster.WorkerNodeEngine
 import com.edgemesh.llm.model.DeviceRole
 import com.edgemesh.llm.network.WifiDirectClusterManager
+import com.edgemesh.llm.service.BackgroundResilienceManager
 import com.edgemesh.llm.service.PrimaryClusterService
 import com.edgemesh.llm.service.WorkerForegroundService
 import kotlinx.coroutines.CoroutineScope
@@ -55,13 +56,15 @@ class EdgeMeshApplication : Application() {
         val saved = sessionStore.read()
         when (saved.activeRole) {
             DeviceRole.PRIMARY -> {
-                runCatching { PrimaryClusterService.start(this) }
+                BackgroundResilienceManager.scheduleKeepAliveWatchdog(this)
+                BackgroundResilienceManager.tryStartClusterService(this, DeviceRole.PRIMARY, fromForegroundUi = false)
                 appScope.launch {
                     primaryCoordinator.restoreSavedSessionIfNeeded()
                 }
             }
             DeviceRole.WORKER -> {
-                runCatching { WorkerForegroundService.start(this) }
+                BackgroundResilienceManager.scheduleKeepAliveWatchdog(this)
+                BackgroundResilienceManager.tryStartClusterService(this, DeviceRole.WORKER, fromForegroundUi = false)
                 // Restore Worker session synchronously (<1 ms) so UI opens directly in active Worker dashboard
                 workerEngine.restoreSavedSessionIfNeeded()
                 appScope.launch {

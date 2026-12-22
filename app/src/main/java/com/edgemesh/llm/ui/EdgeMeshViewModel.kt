@@ -17,6 +17,7 @@ import com.edgemesh.llm.model.InferenceSettings
 import com.edgemesh.llm.model.NodeParticipationMode
 import com.edgemesh.llm.network.WifiDirectClusterManager
 import com.edgemesh.llm.security.PairingPayload
+import com.edgemesh.llm.service.BackgroundResilienceManager
 import com.edgemesh.llm.service.PrimaryClusterService
 import com.edgemesh.llm.service.WorkerForegroundService
 import com.edgemesh.llm.ui.theme.ThemeMode
@@ -93,11 +94,13 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
         val saved = clusterManager.readPersistedSession()
         when (saved.activeRole) {
             DeviceRole.PRIMARY -> {
-                runCatching { PrimaryClusterService.start(app) }
+                BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+                BackgroundResilienceManager.tryStartClusterService(app, DeviceRole.PRIMARY, fromForegroundUi = true)
                 clusterManager.ensurePrimarySessionHealthy()
             }
             DeviceRole.WORKER -> {
-                runCatching { WorkerForegroundService.start(app) }
+                BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+                BackgroundResilienceManager.tryStartClusterService(app, DeviceRole.WORKER, fromForegroundUi = true)
                 clusterManager.nudgeWorkerReconnect()
             }
             DeviceRole.UNASSIGNED -> Unit
@@ -106,7 +109,8 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
 
     fun startAsPrimary(loopbackTestbed: Boolean = false) {
         viewModelScope.launch {
-            runCatching { PrimaryClusterService.start(app) }
+            BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+            BackgroundResilienceManager.tryStartClusterService(app, DeviceRole.PRIMARY, fromForegroundUi = true)
             clusterManager.startPrimaryCluster(loopbackTestbed = loopbackTestbed)
             _navEvents.send(EdgeMeshRoute.ClusterSetup)
         }
@@ -114,6 +118,8 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
 
     fun startAsWorker() {
         viewModelScope.launch {
+            BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+            BackgroundResilienceManager.tryStartClusterService(app, DeviceRole.WORKER, fromForegroundUi = true)
             clusterManager.startWorkerDiscoveryAndAdvertisement()
             _navEvents.send(EdgeMeshRoute.WorkerMode)
         }
@@ -162,8 +168,9 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
     fun connectWorkerViaUri(uriText: String) {
         val parsed = PairingPayload.parseUri(uriText)
         parsed.onSuccess { payload ->
+            BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+            BackgroundResilienceManager.tryStartClusterService(app, DeviceRole.WORKER, fromForegroundUi = true)
             clusterManager.connectWorkerToPrimary(payload)
-            runCatching { WorkerForegroundService.start(app) }
         }.onFailure { err ->
             _toastMessage.value = err.message ?: "Invalid pairing QR/URI"
         }
@@ -183,16 +190,20 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
             pin = cleanPin,
             certFingerprintSha256 = ""
         )
+        BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+        BackgroundResilienceManager.tryStartClusterService(app, DeviceRole.WORKER, fromForegroundUi = true)
         clusterManager.connectWorkerToPrimary(payload)
-        runCatching { WorkerForegroundService.start(app) }
     }
 
     fun connectWifiDirectPeer(deviceAddress: String) {
+        BackgroundResilienceManager.scheduleKeepAliveWatchdog(app)
+        BackgroundResilienceManager.tryStartClusterService(app, DeviceRole.WORKER, fromForegroundUi = true)
         clusterManager.connectWifiDirectPeer(deviceAddress)
     }
 
     fun disconnectWorkerAndReturnHome() {
         viewModelScope.launch {
+            BackgroundResilienceManager.cancelKeepAliveWatchdog(app)
             clusterManager.disconnectLocalWorker()
             runCatching { WorkerForegroundService.stop(app) }
             _navEvents.send(EdgeMeshRoute.RoleSelection)
@@ -267,12 +278,16 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
             val ok = clusterManager.distributeAndInitializeCluster(isFailover = false)
             if (ok) {
                 _navEvents.send(EdgeMeshRoute.PrimaryWorkspace)
-            } else {
-                _toastMessage.value = primaryState.value.statusBanner.ifBlank {
-                    "Model distribution failed — check cluster RAM and connection"
-                }
             }
         }
+    }
+
+    fun cancelDistribution() {
+        clusterManager.cancelDistribution()
+    }
+
+    fun dismissAlert(alertId: String) {
+        clusterManager.dismissAlert(alertId)
     }
 
     fun openWorkspaceIfReady() {
@@ -313,6 +328,7 @@ class EdgeMeshViewModel(application: Application) : AndroidViewModel(application
 
     fun shutdownAndReturnHome() {
         viewModelScope.launch {
+            BackgroundResilienceManager.cancelKeepAliveWatchdog(app)
             clusterManager.shutdownAll(clearSavedSession = true)
             runCatching { PrimaryClusterService.stop(app) }
             runCatching { WorkerForegroundService.stop(app) }

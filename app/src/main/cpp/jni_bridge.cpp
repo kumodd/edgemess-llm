@@ -248,7 +248,8 @@ Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeLoadRealLlamaModelDi
     jint remoteLayerCount,
     jfloatArray tensorSplit,
     jboolean useQ8KvCache,
-    jboolean lowRamMode
+    jboolean lowRamMode,
+    jobject progressCallback
 ) {
     edgemesh::LlamaLoadConfig cfg;
     cfg.modelPath = jstringToStdString(env, modelPath);
@@ -274,6 +275,25 @@ Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeLoadRealLlamaModelDi
         cfg.tensorSplit.resize(static_cast<size_t>(splitCount));
         if (splitCount > 0) {
             env->GetFloatArrayRegion(tensorSplit, 0, splitCount, cfg.tensorSplit.data());
+        }
+    }
+
+    jmethodID onProgressMethod = nullptr;
+    if (progressCallback != nullptr) {
+        jclass cbClass = env->GetObjectClass(progressCallback);
+        if (cbClass != nullptr) {
+            onProgressMethod = env->GetMethodID(cbClass, "onProgress", "(F)Z");
+            env->DeleteLocalRef(cbClass);
+        }
+        if (onProgressMethod != nullptr) {
+            cfg.onLoadProgress = [env, progressCallback, onProgressMethod](float progress) -> bool {
+                jboolean keepGoing = env->CallBooleanMethod(progressCallback, onProgressMethod, static_cast<jfloat>(progress));
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    return false;
+                }
+                return keepGoing == JNI_TRUE;
+            };
         }
     }
 
@@ -340,6 +360,19 @@ Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeStopRpcWorkerServer(
     jlong serverHandle
 ) {
     edgemesh::LlamaRuntimeManager::instance().stopRpcWorkerServer(static_cast<int64_t>(serverHandle));
+}
+
+JNIEXPORT void JNICALL
+Java_com_edgemesh_llm_inference_NativeInferenceBridge_nativeUpdateRpcWorkerMemLimit(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong serverHandle,
+    jlong memLimitBytes
+) {
+    edgemesh::LlamaRuntimeManager::instance().updateRpcWorkerMemLimit(
+        static_cast<int64_t>(serverHandle),
+        static_cast<uint64_t>(std::max<jlong>(0, memLimitBytes))
+    );
 }
 
 JNIEXPORT jlong JNICALL

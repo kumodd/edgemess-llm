@@ -176,6 +176,84 @@ class ClusterResourceAnalyzerTest {
         assertEquals(26, roomyOverview.devicePreviews.filter { it.isActive }.sumOf { it.assignedLayerCount })
     }
 
+    @Test
+    fun `modelCurrentlyLoaded adds back reclaimable shard ram to prevent false insufficient warnings`() {
+        val model = makeModel(sizeBytes = 3_000_000_000L, layers = 32, embedBytes = 320_000_000L)
+        val loadedPrimary = makeNode(
+            id = "p-loaded",
+            name = "Primary-Loaded",
+            role = DeviceRole.PRIMARY,
+            totalRam = 8_000_000_000L,
+            staleAvailRam = 1_600_000_000L,
+            liveTelemetryAvailRam = 1_600_000_000L
+        ).let { n ->
+            val assign = com.edgemesh.llm.model.ShardAssignment(
+                nodeId = n.nodeId,
+                nodeName = n.deviceName,
+                role = n.role,
+                startLayer = 0,
+                endLayer = 15,
+                totalModelLayers = 32,
+                fileStartOffset = 0L,
+                fileEndOffset = 0L,
+                transferBytes = 0L,
+                estimatedRamBytes = 1_800_000_000L
+            )
+            n.copy(
+                shardAssignment = assign,
+                telemetry = n.telemetry?.copy(usedShardRamBytes = 2_000_000_000L)
+            )
+        }
+        val loadedWorker = makeNode(
+            id = "w-loaded",
+            name = "Worker-Loaded",
+            role = DeviceRole.WORKER,
+            totalRam = 8_000_000_000L,
+            staleAvailRam = 1_700_000_000L,
+            liveTelemetryAvailRam = 1_700_000_000L
+        ).let { n ->
+            val assign = com.edgemesh.llm.model.ShardAssignment(
+                nodeId = n.nodeId,
+                nodeName = n.deviceName,
+                role = n.role,
+                startLayer = 16,
+                endLayer = 31,
+                totalModelLayers = 32,
+                fileStartOffset = 0L,
+                fileEndOffset = 0L,
+                transferBytes = 0L,
+                estimatedRamBytes = 1_800_000_000L
+            )
+            n.copy(
+                shardAssignment = assign,
+                telemetry = n.telemetry?.copy(usedShardRamBytes = 1_900_000_000L)
+            )
+        }
+
+        // Without reclaimable offset, both phones look starved (~1.6 GB free each)
+        val rawOverview = ClusterResourceAnalyzer.analyze(
+            nodes = listOf(loadedPrimary, loadedWorker),
+            model = model,
+            requestedContextTokens = 2048,
+            maxDevices = 15,
+            modelCurrentlyLoaded = false
+        )
+        assertEquals(ClusterFeasibilityStatus.INSUFFICIENT, rawOverview.status)
+
+        // With modelCurrentlyLoaded = true, reclaimable RAM is credited back -> NOT INSUFFICIENT
+        val reclaimedOverview = ClusterResourceAnalyzer.analyze(
+            nodes = listOf(loadedPrimary, loadedWorker),
+            model = model,
+            requestedContextTokens = 2048,
+            maxDevices = 15,
+            modelCurrentlyLoaded = true
+        )
+        assertFalse(
+            "Expected runnable cluster after crediting loaded model RSS, got ${reclaimedOverview.status}",
+            reclaimedOverview.status == ClusterFeasibilityStatus.INSUFFICIENT
+        )
+    }
+
     private fun makeNode(
         id: String,
         name: String,
