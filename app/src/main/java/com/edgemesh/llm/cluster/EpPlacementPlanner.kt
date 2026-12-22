@@ -102,16 +102,11 @@ object EpPlacementPlanner {
     const val MAX_REPLICA_HEADROOM_FRACTION: Double = 0.15
 
     /**
-     * Safe usable LLM RAM budget for an Android device (never consumes OS/ART safety margin).
+     * Safe usable LLM RAM budget for an Android device (unified with ShardPlanner so every
+     * Cluster Setup card and pre-flight check agrees on the exact per-device cap).
      */
     fun safeDeviceBudgetBytes(device: DeviceCapability): Long {
-        val avail = max(0L, device.availableRamBytes)
-        val total = max(avail, device.totalRamBytes)
-        // Reserve at least 768 MB (or 22% of available RAM, whichever is larger) for Android OS/ART/Lmkd safety.
-        val osReserve = max(768L * 1024L * 1024L, (avail * 22L) / 100L)
-        val byAvail = (avail - osReserve).coerceAtLeast(0L)
-        val byTotalCap = (total * 52L) / 100L
-        return min(byAvail, byTotalCap)
+        return ShardPlanner.safePhysicalRamBudgetBytes(device.role, device.availableRamBytes)
     }
 
     fun computeManifest(
@@ -165,10 +160,14 @@ object EpPlacementPlanner {
         }
         val totalExpertBytes = layerExpertBytes.sum()
 
-        // Attribute non-expert layer weights to their PP owner from ShardPlan (or evenly if shardPlan is null).
+        val safeBudgets = LongArray(orderedDevices.size) { safeDeviceBudgetBytes(orderedDevices[it]) }
+
+        // Attribute non-expert layer weights to their PP owner when PP is feasible; otherwise balance
+        // non-expert weights proportionally to each device's safe RAM budget so an infeasible whole-layer
+        // PP preview never skews weights onto one phone.
         val nonExpertPerDevice = LongArray(orderedDevices.size)
         val idxByNode = orderedDevices.mapIndexed { idx, d -> d.nodeId to idx }.toMap()
-        if (shardPlan != null && shardPlan.assignments.isNotEmpty()) {
+        if (shardPlan != null && shardPlan.feasible && shardPlan.assignments.isNotEmpty()) {
             for (a in shardPlan.assignments) {
                 val dIdx = idxByNode[a.nodeId] ?: 0
                 for (il in a.startLayer..a.endLayer) {
@@ -179,9 +178,16 @@ object EpPlacementPlanner {
             }
         } else {
             val totalNonExp = layerNonExpertBytes.sum()
-            val perDev = totalNonExp / orderedDevices.size
+            val safeSum = safeBudgets.sum().coerceAtLeast(1L)
+            var assignedNonExp = 0L
             for (dIdx in orderedDevices.indices) {
-                nonExpertPerDevice[dIdx] = perDev
+                val share = if (dIdx == orderedDevices.lastIndex) {
+                    (totalNonExp - assignedNonExp).coerceAtLeast(0L)
+                } else {
+                    (totalNonExp.toDouble() * safeBudgets[dIdx].toDouble() / safeSum.toDouble()).toLong()
+                }
+                nonExpertPerDevice[dIdx] = share
+                assignedNonExp += share
             }
         }
         // Embeddings & LM head stay on Primary (index 0) per cpuHeadOverrides.
@@ -190,10 +196,14 @@ object EpPlacementPlanner {
         val isPleArch = model.architecture.contains("qwen4", ignoreCase = true) ||
             model.architecture.contains("gemma4", ignoreCase = true)
 
-        val safeBudgets = LongArray(orderedDevices.size) { safeDeviceBudgetBytes(orderedDevices[it]) }
         val pleBytes = LongArray(orderedDevices.size) { if (it == 0 && isPleArch) DEFAULT_PLE_WORKING_SET_BYTES else 0L }
         val scratchBytes = LongArray(orderedDevices.size) { DEFAULT_EP_SCRATCH_BYTES + DEFAULT_COMM_BUFFER_BYTES }
-        val kvBytes = LongArray(orderedDevices.size) { kvCacheBytesPerDevice }
+        val dynamicKvPerDevice = if (shardPlan != null && shardPlan.kvBytesPerLayer > 0L) {
+            ((shardPlan.kvBytesPerLayer * nLayers.toLong()) / orderedDevices.size).coerceAtLeast(24L * 1024L * 1024L)
+        } else {
+            kvCacheBytesPerDevice
+        }
+        val kvBytes = LongArray(orderedDevices.size) { dynamicKvPerDevice }
         val availableForExperts = LongArray(orderedDevices.size) { d ->
             (safeBudgets[d] - nonExpertPerDevice[d] - kvBytes[d] - pleBytes[d] - scratchBytes[d]).coerceAtLeast(0L)
         }

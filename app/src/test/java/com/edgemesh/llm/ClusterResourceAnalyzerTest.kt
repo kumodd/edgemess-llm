@@ -254,6 +254,62 @@ class ClusterResourceAnalyzerTest {
         )
     }
 
+    @Test
+    fun midDistributionRisingRssWithoutShardAssignmentKeepsClusterSufficient() {
+        val model = makeModel(sizeBytes = 3_600_000_000L, layers = 32, embedBytes = 250_000_000L)
+        // Simulate mid-distribution state: shardAssignment is still null while native RSS has grown
+        // and MemAvailable has dropped proportionally on both phones.
+        val distPrimary = makeNode(
+            id = "p-dist",
+            name = "Primary-Dist",
+            role = DeviceRole.PRIMARY,
+            totalRam = 8_000_000_000L,
+            staleAvailRam = 1_600_000_000L,
+            liveTelemetryAvailRam = 1_600_000_000L
+        ).let { n ->
+            n.copy(
+                shardAssignment = null,
+                telemetry = n.telemetry?.copy(usedShardRamBytes = 2_000_000_000L)
+            )
+        }
+        val distWorker = makeNode(
+            id = "w-dist",
+            name = "Worker-Dist",
+            role = DeviceRole.WORKER,
+            totalRam = 8_000_000_000L,
+            staleAvailRam = 1_700_000_000L,
+            liveTelemetryAvailRam = 1_700_000_000L
+        ).let { n ->
+            n.copy(
+                shardAssignment = null,
+                telemetry = n.telemetry?.copy(usedShardRamBytes = 1_900_000_000L)
+            )
+        }
+
+        val overview = ClusterResourceAnalyzer.analyze(
+            nodes = listOf(distPrimary, distWorker),
+            model = model,
+            requestedContextTokens = 2048,
+            maxDevices = 15,
+            modelCurrentlyLoaded = true
+        )
+        assertFalse(
+            "Expected mid-distribution cluster to stay runnable without shardAssignment, got ${overview.status}",
+            overview.status == ClusterFeasibilityStatus.INSUFFICIENT
+        )
+    }
+
+    @Test
+    fun cpuHeadOverrideRegexMatchesOutputAndOutputNormWeights() {
+        val regex = Regex("^(output|output_norm|lm_head)(\\..*)?$")
+        assertTrue(regex.matches("output.weight"))
+        assertTrue(regex.matches("output.bias"))
+        assertTrue(regex.matches("output_norm.weight"))
+        assertTrue(regex.matches("lm_head.weight"))
+        assertFalse(regex.matches("blk.0.attn_output.weight"))
+        assertFalse(regex.matches("blk.0.ffn_gate_exps.weight"))
+    }
+
     private fun makeNode(
         id: String,
         name: String,

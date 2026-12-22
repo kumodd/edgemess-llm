@@ -719,7 +719,7 @@ class PrimaryClusterCoordinator(
             socket.keepAlive = true
             socket.soTimeout = 10_000
             socket.startHandshake()
-            socket.soTimeout = 25_000
+            socket.soTimeout = 45_000
             val peerCertFp = EphemeralTlsIdentity.extractPeerFingerprint(socket)
             val cipher = socket.session.cipherSuite ?: "TLS_AES_256_GCM_SHA384"
 
@@ -992,7 +992,22 @@ class PrimaryClusterCoordinator(
 
             // Read subsequent control messages (heartbeats, shard verification ACKs)
             while (currentCoroutineContext().isActive && !socket.isClosed) {
-                val msg = ControlFraming.readFrame(inp)
+                val msg = try {
+                    ControlFraming.readFrame(inp)
+                } catch (e: java.net.SocketTimeoutException) {
+                    val stage = _state.value.stage
+                    val isDistStage = stage == ClusterStage.DISTRIBUTING_MODEL ||
+                        stage == ClusterStage.VERIFYING_SHARDS ||
+                        stage == ClusterStage.RECOVERING_FAILOVER
+                    if (isDistStage && link.rpcProxy?.hasRecentActivity(20_000L) == true) {
+                        android.util.Log.d(
+                            "EdgeMeshCluster",
+                            "Control read timeout on ${hello.nodeId} during active bulk RPC transfer; keeping link alive"
+                        )
+                        continue
+                    }
+                    throw e
+                }
                 when (msg) {
                     is ControlMessage.ShardVerifiedAck -> {
                         if (msg.planEpoch == 0L || link.expectedPlanEpoch == 0L || msg.planEpoch == link.expectedPlanEpoch) {
@@ -1438,14 +1453,23 @@ class PrimaryClusterCoordinator(
         val realBackbonePath = partitioner.resolveRealLlamaBackbonePath(model)
         val useRealDistributedLlama = realBackbonePath != null && NativeInferenceBridge.isNativeLoaded
 
-        // Pre-flight feasibility gate (validates overrideAssignments too when provided)
+        // Pre-flight feasibility gate (for MoE models, allow PP+EP sharding even if whole-layer PP cannot split evenly)
+        val epPreflightManifest = if (model.isMoeModel && model.expertCount >= 4 && liveCaps.isNotEmpty()) {
+            EpPlacementPlanner.computeManifest(
+                model = model,
+                shardPlan = rawPlan,
+                devices = liveCaps,
+                mode = if (liveCaps.size > 1) EpExecutionMode.ADAPTIVE else EpExecutionMode.LOCAL_ONLY
+            )
+        } else null
+        val feasibleUnderPpOrEp = rawPlan.feasible || (epPreflightManifest != null && epPreflightManifest.fitsInClusterRam)
         val capById = liveCaps.associateBy { it.nodeId }
         val overrideExceedsRam = overrideAssignments != null && overrideAssignments.any { a ->
             val cap = capById[a.nodeId] ?: return@any false
             val safeCap = ShardPlanner.safePhysicalRamBudgetBytes(cap.role, cap.availableRamBytes)
             a.estimatedRamBytes > safeCap
         }
-        if (useRealDistributedLlama && (!rawPlan.feasible || overrideExceedsRam)) {
+        if (useRealDistributedLlama && (!feasibleUnderPpOrEp || overrideExceedsRam)) {
             val reqBytes = baseAssignments.sumOf { it.estimatedRamBytes }
             val usableBytes = liveCaps.sumOf { cap ->
                 ShardPlanner.safePhysicalRamBudgetBytes(cap.role, cap.availableRamBytes)
@@ -1453,9 +1477,10 @@ class PrimaryClusterCoordinator(
             val breakdown = liveCaps.joinToString(", ") {
                 "${it.deviceName}: ${ShardPlanner.formatGb(it.availableRamBytes)} free"
             }
-            val msg = "${model.modelName} needs ~${ShardPlanner.formatGb(reqBytes)} across the cluster, " +
-                "but your ${liveCaps.size} phone(s) currently have ~${ShardPlanner.formatGb(usableBytes)} safe RAM " +
-                "($breakdown). Connect another phone, close background apps, or select a smaller model."
+            val msg = epPreflightManifest?.takeIf { !it.fitsInClusterRam }?.constraintReport
+                ?: ("${model.modelName} needs ~${ShardPlanner.formatGb(reqBytes)} across the cluster, " +
+                    "but your ${liveCaps.size} phone(s) currently have ~${ShardPlanner.formatGb(usableBytes)} safe RAM " +
+                    "($breakdown). Connect another phone, close background apps, or select a smaller model.")
             deviceRegistry.updateAllNodes { node ->
                 if (node.isOnline) node.copy(connectionState = NodeConnectionState.AUTHENTICATED, transferProgress = 0f) else node
             }
@@ -1766,10 +1791,20 @@ class PrimaryClusterCoordinator(
                     val updatedAlerts = if (wasCancelled) {
                         s.alerts.filterNot { it.id in distAlertIds }
                     } else {
+                        val alertTitle = when {
+                            errMsg.contains("RPC", ignoreCase = true) ||
+                                errMsg.contains("disconnect", ignoreCase = true) ||
+                                errMsg.contains("connection", ignoreCase = true) ->
+                                "Worker Connection Interrupted"
+                            errMsg.contains("RAM", ignoreCase = true) ||
+                                errMsg.contains("memory", ignoreCase = true) ->
+                                "Insufficient Cluster RAM"
+                            else -> "Model Load Failed"
+                        }
                         val alert = ClusterAlert(
                             id = "dist-load-failed",
                             severity = AlertSeverity.CRITICAL,
-                            title = "Insufficient Cluster RAM / Load Failed",
+                            title = alertTitle,
                             message = errMsg
                         )
                         s.alerts.filterNot { it.id in distAlertIds } + alert
@@ -2518,16 +2553,30 @@ class PrimaryClusterCoordinator(
                 updateWorkerTelemetry(primaryNodeId, primaryTel)
 
                 // 2. Ping every Worker concurrently with bounded write timeout so 1 stalled peer cannot block others
+                val isDistributingNow = snapState.stage in setOf(
+                    ClusterStage.DISTRIBUTING_MODEL,
+                    ClusterStage.VERIFYING_SHARDS,
+                    ClusterStage.RECOVERING_FAILOVER
+                )
                 for ((nodeId, link) in workerLinks.entries.toList()) {
+                    val rpcActive = isDistributingNow && link.rpcProxy?.hasRecentActivity(20_000L) == true
+                    if (rpcActive) {
+                        link.lastPongAtMs = now
+                        link.missedHeartbeats = 0
+                    }
                     val elapsedSincePong = now - link.lastPongAtMs
-                    if (elapsedSincePong > 25_000L && link.missedHeartbeats >= 5) {
+                    if (!rpcActive && elapsedSincePong > 25_000L && link.missedHeartbeats >= 5) {
                         handleWorkerDisconnected(nodeId, link, "Missed heartbeats (awaiting auto-reconnect)")
                         continue
                     }
                     launch {
+                        val writeTimeoutMs = if (isDistributingNow) 12_000L else 5_000L
+                        val failThreshold = if (isDistributingNow) 4 else 2
                         val sentOk = try {
-                            link.missedHeartbeats++
-                            withTimeoutOrNull(5_000L) {
+                            if (!rpcActive) {
+                                link.missedHeartbeats++
+                            }
+                            withTimeoutOrNull(writeTimeoutMs) {
                                 link.sendControl(
                                     ControlMessage.HeartbeatPing(
                                         sequence = seq,
@@ -2545,9 +2594,9 @@ class PrimaryClusterCoordinator(
                         }
                         if (sentOk) {
                             link.consecutiveWriteFailures = 0
-                        } else {
+                        } else if (!rpcActive) {
                             link.consecutiveWriteFailures++
-                            if (link.consecutiveWriteFailures >= 2) {
+                            if (link.consecutiveWriteFailures >= failThreshold) {
                                 handleWorkerDisconnected(nodeId, link, "Heartbeat write failed or timed out (awaiting auto-reconnect)")
                             }
                         }

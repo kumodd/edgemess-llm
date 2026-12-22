@@ -214,4 +214,65 @@ class ExpertParallelismTest {
             assertTrue(meta.isMoeModel)
         }
     }
+
+    @Test
+    fun epUnifiedSafeBudgetAndAnalyzerAgreeOnLiveTwoPhoneCluster() {
+        val gb = 1024L * 1024L * 1024L
+        val pCap = makeDevice("primary", DeviceRole.PRIMARY, 7.83, 2.77, 38.0)
+        val wCap = makeDevice("worker1", DeviceRole.WORKER, 7.81, 2.57, 32.0)
+
+        // Safe budget MUST match ShardPlanner identically (no hidden 160-250 MB penalty).
+        assertEquals(
+            com.edgemesh.llm.cluster.ShardPlanner.safePhysicalRamBudgetBytes(pCap.role, pCap.availableRamBytes),
+            EpPlacementPlanner.safeDeviceBudgetBytes(pCap)
+        )
+        assertEquals(
+            com.edgemesh.llm.cluster.ShardPlanner.safePhysicalRamBudgetBytes(wCap.role, wCap.availableRamBytes),
+            EpPlacementPlanner.safeDeviceBudgetBytes(wCap)
+        )
+
+        val nodes = listOf(
+            com.edgemesh.llm.model.ClusterNodeState(
+                nodeId = pCap.nodeId,
+                deviceName = pCap.deviceName,
+                role = DeviceRole.PRIMARY,
+                hostAddress = "192.168.49.1",
+                controlPort = 8080,
+                tensorPort = 8081,
+                transferPort = 8082,
+                connectionState = com.edgemesh.llm.model.NodeConnectionState.READY,
+                capability = pCap
+            ),
+            com.edgemesh.llm.model.ClusterNodeState(
+                nodeId = wCap.nodeId,
+                deviceName = wCap.deviceName,
+                role = DeviceRole.WORKER,
+                hostAddress = "192.168.49.2",
+                controlPort = 8080,
+                tensorPort = 8081,
+                transferPort = 8082,
+                connectionState = com.edgemesh.llm.model.NodeConnectionState.READY,
+                capability = wCap
+            )
+        )
+        val tmpDir = java.io.File("/tmp/edgemesh_ep_fit_test_nonexistent")
+        val catalog = com.edgemesh.llm.cluster.ClusterModelCatalog
+
+        val granite = catalog.toVirtualMetadata(catalog.BUILTIN_CATALOG.first { it.catalogId == "granite-3.1-3b-a800m-moe" }, tmpDir)
+        val graniteOv = com.edgemesh.llm.cluster.ClusterResourceAnalyzer.analyze(nodes, granite, 2048, 2)
+        assertTrue("Granite MoE should be runnable via PP+EP on 2.77+2.57GB free: ${graniteOv.headline} / ${graniteOv.explanation}",
+            graniteOv.status != com.edgemesh.llm.cluster.ClusterFeasibilityStatus.INSUFFICIENT)
+        val graniteFit = catalog.evaluateCompatibility(granite, listOf(pCap, wCap), 2048)
+        assertTrue("Granite catalog badge should show PP+EP", graniteFit.badgeLabel.contains("PP+EP"))
+
+        val olmoeQ2 = catalog.toVirtualMetadata(catalog.BUILTIN_CATALOG.first { it.catalogId == "olmoe-1b-7b-q2k" }, tmpDir)
+        val olmoeOv = com.edgemesh.llm.cluster.ClusterResourceAnalyzer.analyze(nodes, olmoeQ2, 2048, 2)
+        assertTrue("OLMoE Q2_K should be runnable via PP+EP on 2.77+2.57GB free: ${olmoeOv.headline} / ${olmoeOv.explanation}",
+            olmoeOv.status != com.edgemesh.llm.cluster.ClusterFeasibilityStatus.INSUFFICIENT)
+
+        val qwen30 = catalog.toVirtualMetadata(catalog.BUILTIN_CATALOG.first { it.catalogId == "qwen3-30b-a3b-2507-iq1s" }, tmpDir)
+        val qwen30Ov = com.edgemesh.llm.cluster.ClusterResourceAnalyzer.analyze(nodes, qwen30, 2048, 2)
+        assertEquals(com.edgemesh.llm.cluster.ClusterFeasibilityStatus.INSUFFICIENT, qwen30Ov.status)
+        assertTrue(qwen30Ov.explanation.contains("deficit", ignoreCase = true))
+    }
 }

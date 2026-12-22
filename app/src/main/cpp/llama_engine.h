@@ -98,8 +98,12 @@ private:
     void ensureBackendInitializedLocked();
     void cleanupActiveRpcServersLocked();
     void releaseThreadpoolsLocked();
+    void recordNativeLogError(const char* text);
+    std::string getLastNativeLogError() const;
+    void clearLastNativeLogError();
 
     mutable std::mutex mutex_;
+    mutable std::mutex logErrorMutex_;
     bool backendInitialized_ = false;
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
@@ -108,6 +112,7 @@ private:
     ggml_threadpool* tpPrefill_ = nullptr;
     std::string loadedPath_;
     std::string lastError_;
+    std::string lastLlamaLogError_;
     std::vector<std::string> activeRpcEndpoints_;
     int32_t nCtx_ = 2048;
     int32_t nThreads_ = 4;

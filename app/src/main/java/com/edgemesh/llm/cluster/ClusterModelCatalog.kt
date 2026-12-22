@@ -1148,6 +1148,41 @@ object ClusterModelCatalog {
         } ?: 0.0
         val ctxReduced = plan.recommendedContextTokens < requestedContext.coerceIn(512, model.contextLength.coerceAtLeast(512))
 
+        // For MoE models, evaluate fit using Expert Parallelism sharding rather than whole-layer PP alone.
+        if (model.isMoeModel && model.expertCount >= 4) {
+            val epManifest = EpPlacementPlanner.computeManifest(
+                model = model,
+                shardPlan = plan,
+                devices = onlineNodes,
+                mode = if (onlineNodes.size > 1) EpExecutionMode.ADAPTIVE else EpExecutionMode.LOCAL_ONLY
+            )
+            if (epManifest.fitsInClusterRam) {
+                val epPeakBytes = epManifest.deviceBudgets.maxOfOrNull { it.totalPlannedBytes } ?: plan.peakEstimatedRamBytes
+                val epPeakRatio = epManifest.deviceBudgets.maxOfOrNull {
+                    it.totalPlannedBytes.toDouble() / it.safeRamBudgetBytes.coerceAtLeast(1L).toDouble()
+                } ?: 0.0
+                return if (epPeakRatio >= 0.90) {
+                    ModelClusterFit(
+                        status = FitStatus.COMPATIBLE,
+                        badgeLabel = "PP+EP Tight • ${ShardPlanner.formatGb(epPeakBytes)}/node",
+                        detailMessage = "Experts sharded across $nodeCount phone${if (nodeCount == 1) "" else "s"} with limited headroom",
+                        peakNodeRamBytes = epPeakBytes,
+                        totalModelRamBytes = model.estimatedTotalWeightsBytes,
+                        availableClusterRamBytes = availClusterRam
+                    )
+                } else {
+                    ModelClusterFit(
+                        status = FitStatus.OPTIMAL,
+                        badgeLabel = "PP+EP • ${ShardPlanner.formatGb(epPeakBytes)}/node",
+                        detailMessage = "Experts sharded comfortably across $nodeCount phone${if (nodeCount == 1) "" else "s"}",
+                        peakNodeRamBytes = epPeakBytes,
+                        totalModelRamBytes = model.estimatedTotalWeightsBytes,
+                        availableClusterRamBytes = availClusterRam
+                    )
+                }
+            }
+        }
+
         return when {
             !plan.feasible -> ModelClusterFit(
                 status = FitStatus.CONSTRAINED,

@@ -103,7 +103,7 @@ object ClusterResourceAnalyzer {
             val total = node.capability.totalRamBytes.coerceAtLeast(1L)
             val rawAvail = (node.telemetry?.availableRamBytes?.takeIf { it > 0L } ?: node.capability.availableRamBytes)
                 .coerceIn(0L, total)
-            val reclaimable = if (modelCurrentlyLoaded && node.shardAssignment != null && node.telemetry != null) {
+            val reclaimable = if (modelCurrentlyLoaded && node.telemetry != null) {
                 (node.telemetry.usedShardRamBytes - 180_000_000L).coerceAtLeast(0L)
             } else {
                 0L
@@ -366,7 +366,59 @@ object ClusterResourceAnalyzer {
             }
         }
 
-        val allocatableLayers = plan?.totalAllocatableLayers ?: 0
+        // EP-aware feasibility override for MoE models: when expert sharding fits within every
+        // device's safe RAM budget, avoid falsely flagging whole-layer PP quantization slack as INSUFFICIENT.
+        val epManifest = if (model.isMoeModel && model.expertCount >= 4 && effectiveCaps.isNotEmpty()) {
+            val kvPerDev = if (plan != null && plan.kvBytesPerLayer > 0L) {
+                ((plan.kvBytesPerLayer * totalLayers.toLong()) / effectiveCaps.size).coerceAtLeast(24L * 1024L * 1024L)
+            } else {
+                48L * 1024L * 1024L
+            }
+            EpPlacementPlanner.computeManifest(
+                model = model,
+                shardPlan = plan,
+                devices = effectiveCaps,
+                mode = if (effectiveCaps.size > 1) EpExecutionMode.ADAPTIVE else EpExecutionMode.LOCAL_ONLY,
+                kvCacheBytesPerDevice = kvPerDev
+            )
+        } else null
+
+        val useEpFeasibility = epManifest != null && epManifest.fitsInClusterRam
+        val finalBottlenecks = if (useEpFeasibility) mutableListOf<String>() else bottlenecks
+        val finalPreviews = if (useEpFeasibility && epManifest != null) {
+            val epBudgetByNode = epManifest.deviceBudgets.associateBy { it.nodeId }
+            previews.map { prev ->
+                val b = epBudgetByNode[prev.nodeId] ?: return@map prev
+                val epWeights = b.nonExpertModelBytes + b.assignedExpertBytes + b.replicaExpertBytes
+                val epTotal = b.totalPlannedBytes
+                val epUtil = if (b.safeRamBudgetBytes > 0L) {
+                    (epTotal.toDouble() / b.safeRamBudgetBytes.toDouble()).toFloat()
+                } else 2.0f
+                val epFit = when {
+                    epTotal > b.safeRamBudgetBytes -> {
+                        finalBottlenecks += prev.deviceName
+                        DeviceFitStatus.OVER_LIMIT
+                    }
+                    epUtil >= 0.90f -> DeviceFitStatus.TIGHT
+                    else -> DeviceFitStatus.COMFORTABLE
+                }
+                val expPerL = b.assignedPrimaryExpertsTotal / epManifest.nLayers.coerceAtLeast(1)
+                prev.copy(
+                    estimatedWeightsBytes = epWeights,
+                    estimatedKvBytes = b.kvAndRuntimeOverheadBytes,
+                    estimatedOverheadBytes = b.pleWorkingSetBytes + b.epScratchBytes,
+                    estimatedAllocationBytes = epTotal,
+                    utilizationOfSafeBudget = epUtil,
+                    fitStatus = epFit,
+                    statusDetail = "PP+EP: $expPerL/${epManifest.nExperts} exp/L" +
+                        if (b.assignedReplicaExpertsTotal > 0) " · +${b.assignedReplicaExpertsTotal} rep" else ""
+                )
+            }
+        } else {
+            previews
+        }
+
+        val allocatableLayers = if (useEpFeasibility) totalLayers else (plan?.totalAllocatableLayers ?: 0)
         val anyThermallyThrottled = activeNodes.any { node ->
             val tel = node.telemetry
             val th = tel?.thermalStatus ?: node.capability.thermalStatus
@@ -376,32 +428,43 @@ object ClusterResourceAnalyzer {
             effectiveTempC >= 43.0f ||
                 ((th == ThermalLevel.SEVERE || th == ThermalLevel.CRITICAL) && effectiveTempC >= 42.5f)
         }
-        val anyTight = previews.any { it.fitStatus == DeviceFitStatus.TIGHT }
+        val anyTight = finalPreviews.any { it.fitStatus == DeviceFitStatus.TIGHT }
 
         val status = when {
-            plan == null || !plan.feasible || bottlenecks.isNotEmpty() || allocatableLayers < totalLayers ->
+            useEpFeasibility && finalBottlenecks.isEmpty() ->
+                if (modelReqs.contextWasReduced || anyTight || anyThermallyThrottled) {
+                    ClusterFeasibilityStatus.LIMITED
+                } else {
+                    ClusterFeasibilityStatus.SUFFICIENT
+                }
+            plan == null || !plan.feasible || finalBottlenecks.isNotEmpty() || allocatableLayers < totalLayers ->
                 ClusterFeasibilityStatus.INSUFFICIENT
             modelReqs.contextWasReduced || anyTight || anyThermallyThrottled ->
                 ClusterFeasibilityStatus.LIMITED
             else -> ClusterFeasibilityStatus.SUFFICIENT
         }
 
-        val bottleneckLabel = bottlenecks.distinct().joinToString(", ")
-        val headline = when (status) {
-            ClusterFeasibilityStatus.SUFFICIENT -> "Sufficient Cluster Resources"
-            ClusterFeasibilityStatus.LIMITED -> "Limited Headroom — Runnable with Constraints"
-            ClusterFeasibilityStatus.INSUFFICIENT -> "Insufficient Resources for ${model.modelName}"
+        val bottleneckLabel = finalBottlenecks.distinct().joinToString(", ")
+        val headline = when {
+            useEpFeasibility && status == ClusterFeasibilityStatus.SUFFICIENT ->
+                "Sufficient for PP + EP (${epManifest!!.nExperts} Experts Sharded)"
+            useEpFeasibility && status == ClusterFeasibilityStatus.LIMITED ->
+                "Limited Headroom — Runnable via PP + EP"
+            status == ClusterFeasibilityStatus.SUFFICIENT -> "Sufficient Cluster Resources"
+            status == ClusterFeasibilityStatus.LIMITED -> "Limited Headroom — Runnable with Constraints"
+            else -> "Insufficient Resources for ${model.modelName}"
         }
-        val explanation = when (status) {
-            ClusterFeasibilityStatus.SUFFICIENT ->
+        val explanation = when {
+            useEpFeasibility && epManifest != null -> epManifest.constraintReport
+            status == ClusterFeasibilityStatus.SUFFICIENT ->
                 "All $totalLayers layers fit across ${activeNodes.size} phone(s) at ${effectiveCtx}-token context (~${ShardPlanner.formatGb(modelReqs.totalRequiredBytes)} total)."
-            ClusterFeasibilityStatus.LIMITED -> buildString {
+            status == ClusterFeasibilityStatus.LIMITED -> buildString {
                 val reasons = mutableListOf<String>()
                 if (modelReqs.contextWasReduced) {
                     reasons += "context auto-capped to $effectiveCtx tokens (from $reqCtxClamped) to fit KV cache"
                 }
                 if (anyTight) {
-                    val tightNames = previews.filter { it.fitStatus == DeviceFitStatus.TIGHT }.joinToString(", ") { it.deviceName }
+                    val tightNames = finalPreviews.filter { it.fitStatus == DeviceFitStatus.TIGHT }.joinToString(", ") { it.deviceName }
                     reasons += "tight RAM (>90% of safe cap) on $tightNames"
                 }
                 if (anyThermallyThrottled) {
@@ -409,10 +472,11 @@ object ClusterResourceAnalyzer {
                 }
                 append("Model can run ($totalLayers/$totalLayers layers), with ${reasons.joinToString("; ")}.")
             }
-            ClusterFeasibilityStatus.INSUFFICIENT -> when {
-                bottlenecks.isNotEmpty() && cumAvail >= modelReqs.totalRequiredBytes ->
+            epManifest != null && !epManifest.fitsInClusterRam -> epManifest.constraintReport
+            else -> when {
+                finalBottlenecks.isNotEmpty() && cumAvail >= modelReqs.totalRequiredBytes ->
                     "Even with ${ShardPlanner.formatGb(cumAvail)} combined free RAM, per-device limits prevent running: $bottleneckLabel exceed safe memory budget."
-                bottlenecks.isNotEmpty() ->
+                finalBottlenecks.isNotEmpty() ->
                     "Cluster fits $allocatableLayers of $totalLayers layers safely. $bottleneckLabel exceed safe RAM cap—connect another phone, free RAM, or choose a smaller model."
                 else ->
                     "Cluster can safely host $allocatableLayers of $totalLayers layers (${ShardPlanner.formatGb(activeSafeBudget)} safe vs ${ShardPlanner.formatGb(modelReqs.totalRequiredBytes)} needed). Add another phone or pick a smaller model."
@@ -431,12 +495,12 @@ object ClusterResourceAnalyzer {
             osReservedRamBytes = osReserved,
             modelRequirements = modelReqs,
             plan = plan,
-            devicePreviews = previews,
+            devicePreviews = finalPreviews,
             allocatableLayerCapacity = allocatableLayers,
             status = status,
             headline = headline,
             explanation = explanation,
-            bottleneckDeviceNames = bottlenecks.distinct()
+            bottleneckDeviceNames = finalBottlenecks.distinct()
         )
     }
 }

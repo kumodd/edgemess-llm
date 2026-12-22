@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -320,12 +321,41 @@ LlamaRuntimeManager& LlamaRuntimeManager::instance() {
     return mgr;
 }
 
+void LlamaRuntimeManager::recordNativeLogError(const char* text) {
+    if (!text) return;
+    std::string s(text);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+        s.pop_back();
+    }
+    if (s.empty()) return;
+    std::lock_guard<std::mutex> lock(logErrorMutex_);
+    lastLlamaLogError_ = std::move(s);
+}
+
+std::string LlamaRuntimeManager::getLastNativeLogError() const {
+    std::lock_guard<std::mutex> lock(logErrorMutex_);
+    return lastLlamaLogError_;
+}
+
+void LlamaRuntimeManager::clearLastNativeLogError() {
+    std::lock_guard<std::mutex> lock(logErrorMutex_);
+    lastLlamaLogError_.clear();
+}
+
 void LlamaRuntimeManager::ensureBackendInitializedLocked() {
     if (!backendInitialized_) {
         std::signal(SIGPIPE, SIG_IGN);
         llama_log_set([](enum ggml_log_level level, const char* text, void*) {
             if (level >= GGML_LOG_LEVEL_WARN && text) {
                 __android_log_print(ANDROID_LOG_WARN, LLAMA_TAG, "%s", text);
+                if (level >= GGML_LOG_LEVEL_ERROR ||
+                    std::strstr(text, "error loading model:") != nullptr ||
+                    std::strstr(text, "denied by mem_limit") != nullptr ||
+                    std::strstr(text, "denied by live OS headroom") != nullptr ||
+                    std::strstr(text, "Remote RPC peer disconnected") != nullptr ||
+                    std::strstr(text, "Failed to connect") != nullptr) {
+                    LlamaRuntimeManager::instance().recordNativeLogError(text);
+                }
             }
         }, nullptr);
         llama_backend_init();
@@ -374,6 +404,7 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
     } pauseGuard{tpDecode_, tpPrefill_};
 
     lastError_.clear();
+    clearLastNativeLogError();
     abortRequested_.store(false, std::memory_order_relaxed);
 
     if (!checkCpuCompatibility(lastError_)) {
@@ -447,7 +478,7 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
         mparams.n_gpu_layers = config.remoteLayerCount + 1;
 
         // Keep LM output norm + projection on Primary CPU so logits (~vocab_size floats) never cross Wi-Fi
-        cpuHeadOverrides[0].pattern = "^(output|lm_head)(\\.|_norm\\.|_weight)?$";
+        cpuHeadOverrides[0].pattern = "^(output|output_norm|lm_head)(\\..*)?$";
         cpuHeadOverrides[0].buft = ggml_backend_cpu_buffer_type();
         mparams.tensor_buft_overrides = cpuHeadOverrides;
 
@@ -545,10 +576,33 @@ bool LlamaRuntimeManager::loadModelDistributed(const LlamaLoadConfig& config) {
     }
 
     if (model_ == nullptr) {
-        if (hasAnyRpcFailed()) {
-            lastError_ = "Worker RPC connection dropped while streaming model weights";
+        const std::string logDetail = getLastNativeLogError();
+        if (abortRequested_.load(std::memory_order_relaxed)) {
+            if (lastError_.empty()) {
+                lastError_ = "Model distribution cancelled by user";
+            }
+        } else if (hasAnyRpcFailed()) {
+            lastError_ = logDetail.empty()
+                ? "Worker RPC connection dropped while streaming model weights"
+                : "Worker RPC connection dropped while streaming model weights (" + logDetail + ")";
+        } else if (!logDetail.empty()) {
+            std::string lower = logDetail;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            const bool isRamError =
+                lower.find("mem_limit") != std::string::npos ||
+                lower.find("headroom") != std::string::npos ||
+                lower.find("alloc") != std::string::npos ||
+                lower.find("out of memory") != std::string::npos ||
+                lower.find("buffer") != std::string::npos;
+            if (isRamError) {
+                lastError_ = "Insufficient cluster RAM — model weights exceeded safe memory budget on one or more devices (" + logDetail + ")";
+            } else {
+                lastError_ = "Model load failed: " + logDetail;
+            }
         } else {
-            lastError_ = "Insufficient cluster RAM — model weights exceeded safe memory budget on one or more devices";
+            lastError_ = "Model failed to load across cluster devices — check worker connection and available RAM";
         }
         LLOGE("%s: %s", lastError_.c_str(), config.modelPath.c_str());
         epRuntime_.reset();
@@ -862,6 +916,7 @@ LlamaGenerationStats LlamaRuntimeManager::generateChatStream(
     } pauseGuard{tpDecode_, tpPrefill_};
 
     lastError_.clear();
+    clearLastNativeLogError();
     abortRequested_.store(false, std::memory_order_relaxed);
     if (model_ == nullptr || ctx_ == nullptr) {
         stats.error = "Real GGUF model is not loaded in llama.cpp";

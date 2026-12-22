@@ -177,6 +177,7 @@ object TlsRpcTunnel {
         private var acceptJob: Job? = null
         private val activeSockets = Collections.synchronizedSet(HashSet<Socket>())
         private val bytesProxiedCounter = AtomicLong(0L)
+        private val lastActivityAtMs = AtomicLong(0L)
 
         val localPort: Int
             get() = serverSocket.localPort
@@ -186,6 +187,11 @@ object TlsRpcTunnel {
 
         val bytesProxied: Long
             get() = bytesProxiedCounter.get()
+
+        fun hasRecentActivity(withinMs: Long = 15_000L): Boolean {
+            val last = lastActivityAtMs.get()
+            return last > 0L && (System.currentTimeMillis() - last) <= withinMs
+        }
 
         fun start(scope: CoroutineScope) {
             acceptJob?.cancel()
@@ -234,10 +240,10 @@ object TlsRpcTunnel {
                 activeSockets.add(tls)
 
                 val downJob = scope.launch(Dispatchers.IO) {
-                    pipeStream(tls.inputStream, localSock.outputStream, bytesProxiedCounter)
+                    pipeStream(tls.inputStream, localSock.outputStream, bytesProxiedCounter, lastActivityAtMs)
                     runCatching { localSock.shutdownOutput() }
                 }
-                pipeStream(localSock.inputStream, tls.outputStream, bytesProxiedCounter)
+                pipeStream(localSock.inputStream, tls.outputStream, bytesProxiedCounter, lastActivityAtMs)
                 withTimeoutOrNull(400L) { downJob.join() }
                 downJob.cancel()
             } catch (_: Exception) {

@@ -134,33 +134,44 @@ fun ClusterSetupScreen(
         state.stage == ClusterStage.VERIFYING_SHARDS ||
         state.stage == ClusterStage.RECOVERING_FAILOVER
     val isReady = state.stage == ClusterStage.READY || state.stage == ClusterStage.INFERRING
+    val isModelOccupyingRam = isReady || isDistributing
 
     // Live-RAM-aware resource signature (quantized to 32 MB buckets so UI updates promptly on RAM/join/leave)
     val liveResourceKey = state.nodes.joinToString("|") { n ->
         val liveAvail = n.telemetry?.availableRamBytes?.takeIf { it > 0L } ?: n.capability.availableRamBytes
+        val usedRss = n.telemetry?.usedShardRamBytes ?: 0L
         val bucketMb = liveAvail / (32L * 1024L * 1024L)
+        val rssBucketMb = usedRss / (32L * 1024L * 1024L)
         val th = n.telemetry?.thermalStatus ?: n.capability.thermalStatus
-        "${n.nodeId}:${n.connectionState}:${n.participationMode}:$bucketMb:${th}:${(n.measuredLayerExecMs * 10).toInt()}"
+        "${n.nodeId}:${n.connectionState}:${n.participationMode}:$bucketMb:$rssBucketMb:${th}:${(n.measuredLayerExecMs * 10).toInt()}"
     }
     val resourceOverview = remember(
         liveResourceKey,
         state.selectedModel,
         state.settings.maxContextTokens,
-        state.clusterConfig.maxDevices
+        state.clusterConfig.maxDevices,
+        isModelOccupyingRam
     ) {
         ClusterResourceAnalyzer.analyze(
             nodes = state.nodes,
             model = state.selectedModel,
             requestedContextTokens = state.settings.maxContextTokens,
             maxDevices = state.clusterConfig.maxDevices,
-            modelCurrentlyLoaded = isReady
+            modelCurrentlyLoaded = isModelOccupyingRam
         )
     }
 
     // Heartbeat-immune topology signature so scrolling 16+ models never recomposes on 1s telemetry pings
-    val rawActiveCaps = state.nodes.filter { it.isActiveParticipant }.map {
-        val liveAvail = it.telemetry?.availableRamBytes?.takeIf { ram -> ram > 0L } ?: it.capability.availableRamBytes
-        it.capability.copy(availableRamBytes = liveAvail)
+    val rawActiveCaps = state.nodes.filter { it.isActiveParticipant }.map { node ->
+        val total = node.capability.totalRamBytes.coerceAtLeast(1L)
+        val rawAvail = (node.telemetry?.availableRamBytes?.takeIf { ram -> ram > 0L } ?: node.capability.availableRamBytes)
+            .coerceIn(0L, total)
+        val reclaimable = if (isModelOccupyingRam && node.telemetry != null) {
+            (node.telemetry.usedShardRamBytes - 180_000_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        node.capability.copy(availableRamBytes = (rawAvail + reclaimable).coerceIn(0L, total))
     }
     val topologySig = buildStableTopologySignature(rawActiveCaps)
     val stableActiveCaps = remember(topologySig) { rawActiveCaps }

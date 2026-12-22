@@ -846,6 +846,8 @@ bool EpRuntime::loadExpertTensorImpl(
         const size_t allocSize = std::max<size_t>(ggml_backend_buft_get_alloc_size(buft, st), ggml_nbytes(st));
         ggml_backend_buffer_t roleBuf = ggml_backend_buft_alloc_buffer(buft, allocSize + align);
         if (!roleBuf) {
+            std::fprintf(stderr, "EdgeMesh EP: alloc_buffer failed (layer=%d, dev=%zu, role=%d, size=%zu bytes)\n",
+                         il, d, role, allocSize + align);
             return false;
         }
         ggml_backend_buffer_set_usage(roleBuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -862,12 +864,18 @@ bool EpRuntime::loadExpertTensorImpl(
         if (expertDim < 0) {
             ggml_backend_tensor_set(st, staging.data(), 0, staging.size());
         } else {
-            // Stream contiguous runs of owned experts in single read_range calls.
+            // Stream contiguous runs of owned experts in <= 4 MiB chunks to bound memory spikes and keep RPC responsive.
+            constexpr size_t kMaxChunkBytes = 4ULL * 1024ULL * 1024ULL;
             const size_t sliceBytes = meta.expertSliceBytes;
+            const size_t maxExpertsPerChunk = (sliceBytes > 0)
+                ? std::max<size_t>(1, kMaxChunkBytes / sliceBytes)
+                : 1;
             size_t idx = 0;
             while (idx < k) {
                 size_t run = 1;
-                while (idx + run < k && ds.ownedExperts[idx + run] == ds.ownedExperts[idx] + static_cast<int32_t>(run)) {
+                while (idx + run < k &&
+                       run < maxExpertsPerChunk &&
+                       ds.ownedExperts[idx + run] == ds.ownedExperts[idx] + static_cast<int32_t>(run)) {
                     ++run;
                 }
                 const uint64_t srcOff = static_cast<uint64_t>(ds.ownedExperts[idx]) * sliceBytes;

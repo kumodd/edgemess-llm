@@ -384,7 +384,7 @@ class WorkerNodeEngine(
                     )
                     socket.tcpNoDelay = true
                     socket.keepAlive = true
-                    socket.soTimeout = 35_000 // Detect silent half-open dead Wi-Fi sockets cleanly (tolerates Doze/idle polls)
+                    socket.soTimeout = 55_000 // Tolerate heavy Wi-Fi weight streaming when heartbeats queue behind bulk TLS traffic
                     controlSocket = socket
 
                     val peerPrimaryFp = EphemeralTlsIdentity.extractPeerFingerprint(socket)
@@ -766,6 +766,9 @@ class WorkerNodeEngine(
                     val listenAddr = if (preferLoopback) InetAddress.getByName("127.0.0.1") else InetAddress.getByName("0.0.0.0")
                     val cacheDir = File(appContext.filesDir, "worker_rpc_cache/${this@WorkerNodeEngine.nodeId}").apply { mkdirs() }
                     pruneRpcCacheDirectory(cacheDir)
+                    // Evict any wedged half-open client blocking rpc_server_accept_loop and free old buffers before sampling RAM
+                    rpcTlsIngress?.closeActiveClients()
+                    delay(150L)
                     val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                     val memInfo = ActivityManager.MemoryInfo()
                     am?.getMemoryInfo(memInfo)
@@ -776,18 +779,19 @@ class WorkerNodeEngine(
                     } else {
                         _state.value.capability?.availableRamBytes ?: 3_000_000_000L
                     }
-                    val freshSafeLimit = ShardPlanner.safePhysicalRamBudgetBytes(
+                    val baseSafeLimit = ShardPlanner.safePhysicalRamBudgetBytes(
                         role = DeviceRole.WORKER,
                         availableRamBytes = freshAvail
-                    ).coerceAtLeast(256_000_000L)
+                    )
+                    val maxWithOsMargin = (freshAvail - 420_000_000L).coerceAtLeast(256_000_000L)
+                    val freshSafeLimit = (baseSafeLimit + 200_000_000L)
+                        .coerceAtMost(maxWithOsMargin)
+                        .coerceAtLeast(256_000_000L)
                     if (id != null && (rpcServerHandle <= 0L || rpcTlsIngress == null)) {
                         ensureRpcWorkerRunning(id, listenAddr, freshAvail)
                     } else if (rpcServerHandle > 0L) {
                         NativeInferenceBridge.updateRpcWorkerMemLimit(rpcServerHandle, freshSafeLimit)
                     }
-                    // Evict any wedged half-open client blocking rpc_server_accept_loop and let it exit cleanly before Primary connects
-                    rpcTlsIngress?.closeActiveClients()
-                    delay(80L)
                     rpcTlsIngress?.resetTransferStats()
                     rpcKvCachedTokens = 0
                     rpcKvMaxTokens = a.maxContextTokens
